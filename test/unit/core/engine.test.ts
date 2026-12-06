@@ -1,0 +1,323 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AdapterEvents,
+  ClientAdapter,
+  ConsumedMessage,
+  OffsetToCommit,
+  TopicPartition,
+} from '../../../src/core/client-adapter.js';
+import { Engine, type EngineOptions } from '../../../src/core/engine.js';
+import { ParallelConsumerError } from '../../../src/errors.js';
+
+const TOPIC = 'order-events';
+
+/** Stands in for a Kafka client: the test decides what it delivers and sees what it commits. */
+class FakeAdapter implements ClientAdapter {
+  events: AdapterEvents | undefined;
+  readonly commits: OffsetToCommit[][] = [];
+  readonly paused: TopicPartition[] = [];
+  stopped = false;
+  failNextCommit = false;
+
+  start(events: AdapterEvents): Promise<void> {
+    this.events = events;
+    return Promise.resolve();
+  }
+
+  commit(offsets: readonly OffsetToCommit[]): Promise<void> {
+    if (this.failNextCommit) {
+      this.failNextCommit = false;
+      return Promise.reject(new Error('coordinator not available'));
+    }
+    this.commits.push([...offsets]);
+    return Promise.resolve();
+  }
+
+  pause(partitions: readonly TopicPartition[]): void {
+    this.paused.push(...partitions);
+  }
+
+  resume(): void {
+    // not used yet
+  }
+
+  stop(): Promise<void> {
+    this.stopped = true;
+    return Promise.resolve();
+  }
+
+  assign(...partitions: number[]): void {
+    this.events?.onAssignment(partitions.map((partition) => ({ topic: TOPIC, partition })));
+  }
+
+  /** Deliver messages to one partition: [offset, key] pairs. */
+  deliver(partition: number, ...messages: [offset: number, key: string | null][]): void {
+    this.events?.onMessages(
+      messages.map(([offset, key]) => ({
+        topic: TOPIC,
+        partition,
+        offset: BigInt(offset),
+        key: key === null ? null : Buffer.from(key),
+        original: `${String(partition)}:${String(offset)}`,
+      })),
+    );
+  }
+}
+
+/** Let pending promise callbacks run. */
+const flush = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+/** An engine whose handler waits until the test finishes each message ("partition:offset"). */
+async function setup(options: Partial<EngineOptions> = {}) {
+  const adapter = new FakeAdapter();
+  const started: string[] = [];
+  const pending = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
+  const handlerErrors: unknown[] = [];
+  const commitErrors: unknown[] = [];
+
+  const engine = new Engine({
+    adapter,
+    concurrency: 10,
+    handler: (message) =>
+      new Promise<void>((resolve, reject) => {
+        const id = message.original as string;
+        started.push(id);
+        pending.set(id, { resolve, reject });
+      }),
+    onHandlerError: (error) => {
+      handlerErrors.push(error);
+    },
+    onCommitError: (error) => {
+      commitErrors.push(error);
+    },
+    ...options,
+  });
+  await engine.start();
+
+  const finish = async (...ids: string[]): Promise<void> => {
+    for (const id of ids) {
+      pending.get(id)?.resolve();
+    }
+    await flush();
+  };
+  const fail = async (id: string, error: Error): Promise<void> => {
+    pending.get(id)?.reject(error);
+    await flush();
+  };
+  const commitsFor = (partition: number) =>
+    adapter.commits
+      .flat()
+      .filter((c) => c.partition === partition)
+      .map((c) => c.offset);
+
+  return { engine, adapter, started, finish, fail, handlerErrors, commitErrors, commitsFor };
+}
+
+describe('Engine', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('rejects an invalid commit interval', () => {
+    const make = (commitIntervalMs: number) =>
+      new Engine({
+        adapter: new FakeAdapter(),
+        concurrency: 1,
+        handler: () => undefined,
+        commitIntervalMs,
+        onHandlerError: () => undefined,
+        onCommitError: () => undefined,
+      });
+
+    expect(() => make(0)).toThrow(ParallelConsumerError);
+    expect(() => make(Number.NaN)).toThrow(ParallelConsumerError);
+  });
+
+  it('cannot be started twice', async () => {
+    const { engine } = await setup();
+
+    await expect(engine.start()).rejects.toThrow(ParallelConsumerError);
+    await engine.stop();
+  });
+
+  it('runs different keys of one partition in parallel, same key in order', async () => {
+    const { adapter, started, finish, engine } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123'], [1, '456'], [2, '123'], [3, '456'], [4, '123']);
+
+    expect(started).toEqual(['2:0', '2:1']); // one head per key
+
+    await finish('2:0', '2:1');
+    expect(started).toEqual(['2:0', '2:1', '2:2', '2:3']);
+
+    await finish('2:2', '2:3');
+    await finish('2:4');
+    await engine.stop();
+  });
+
+  it('commits the next offset to read once messages are finished', async () => {
+    const { adapter, finish, engine, commitsFor } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123'], [1, '456']);
+
+    await engine.commit();
+    expect(commitsFor(2)).toEqual([0n]); // nothing finished: commit stays at the start
+
+    await finish('2:0', '2:1');
+    await engine.commit();
+    expect(commitsFor(2)).toEqual([0n, 2n]);
+  });
+
+  it('never commits past a slow message (the PDF example)', async () => {
+    const { adapter, finish, engine, commitsFor } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123'], [1, '456'], [2, '123'], [3, '456'], [4, '123']);
+
+    await finish('2:0', '2:1'); // round 1
+    await finish('2:3'); // 456 PAID done, 123 PAID (offset 2) is slow
+    await engine.commit();
+
+    expect(commitsFor(2).at(-1)).toBe(2n);
+  });
+
+  it('does not send a commit when nothing moved', async () => {
+    const { adapter, finish, engine } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123']);
+    await finish('2:0');
+
+    await engine.commit();
+    await engine.commit();
+
+    expect(adapter.commits).toHaveLength(1);
+  });
+
+  it('skips offsets delivered again after a rebalance', async () => {
+    const { adapter, started, finish } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123'], [1, '456']);
+    await finish('2:0');
+
+    adapter.assign(2); // rejoin keeps partition 2
+    adapter.deliver(2, [0, '123'], [1, '456'], [2, '789']); // KafkaJS restarts from the commit
+
+    expect(started.filter((id) => id === '2:0')).toHaveLength(1);
+    expect(started.filter((id) => id === '2:1')).toHaveLength(1);
+    expect(started).toContain('2:2');
+  });
+
+  it('ignores messages of partitions it does not own', async () => {
+    const { adapter, started } = await setup();
+    adapter.assign(1);
+    adapter.deliver(2, [0, '123']);
+
+    expect(started).toEqual([]);
+  });
+
+  it('drops queued work of a lost partition and stops committing it', async () => {
+    const { adapter, started, finish, engine, commitsFor } = await setup();
+    adapter.assign(1, 2);
+    adapter.deliver(2, [0, '123'], [1, '123']); // offset 1 waits behind offset 0
+
+    adapter.assign(1); // partition 2 is taken away
+    await finish('2:0'); // the running one finishes anyway
+
+    expect(started).toEqual(['2:0']); // offset 1 never runs here: the new owner gets it
+    await engine.commit();
+    expect(commitsFor(2)).toEqual([]);
+  });
+
+  it('runs a message again on its new owner without mixing up old state', async () => {
+    const { adapter, started, finish } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123']);
+
+    adapter.assign(); // lost
+    adapter.assign(2); // and given back
+    adapter.deliver(2, [0, '123']); // fresh tracker: delivered again
+    await finish('2:0');
+
+    expect(started.filter((id) => id === '2:0')).toHaveLength(2);
+  });
+
+  it('reports a failed handler and holds the commit point', async () => {
+    const { adapter, finish, fail, engine, handlerErrors, commitsFor } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123'], [1, '456']);
+
+    const boom = new Error('payment API down');
+    await fail('2:0', boom);
+    await finish('2:1');
+    await engine.commit();
+
+    expect(handlerErrors).toEqual([boom]);
+    expect(commitsFor(2)).toEqual([0n]); // never past the failed offset 0
+  });
+
+  it('reports a failed commit and retries it on the next commit', async () => {
+    const { adapter, finish, engine, commitErrors, commitsFor } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123']);
+    await finish('2:0');
+
+    adapter.failNextCommit = true;
+    await engine.commit();
+    expect(commitErrors).toHaveLength(1);
+    expect(commitsFor(2)).toEqual([]);
+
+    await engine.commit();
+    expect(commitsFor(2)).toEqual([1n]);
+  });
+
+  it('commits on a timer', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const { adapter, finish, commitsFor } = await setup({ commitIntervalMs: 1000 });
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123']);
+    await finish('2:0');
+
+    expect(commitsFor(2)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(commitsFor(2)).toEqual([1n]);
+  });
+
+  it('stops by pausing, finishing the work, committing, then leaving', async () => {
+    const { adapter, finish, engine, commitsFor } = await setup();
+    adapter.assign(2);
+    adapter.deliver(2, [0, '123']);
+
+    const stopping = engine.stop();
+    expect(adapter.paused).toEqual([expect.objectContaining({ topic: TOPIC, partition: 2 })]);
+    expect(adapter.stopped).toBe(false); // still waiting for offset 0
+
+    await finish('2:0');
+    await stopping;
+
+    expect(commitsFor(2)).toEqual([1n]);
+    expect(adapter.stopped).toBe(true);
+  });
+
+  it('keeps a message object unchanged for the handler', async () => {
+    const seen: ConsumedMessage[] = [];
+    const adapter = new FakeAdapter();
+    const engine = new Engine({
+      adapter,
+      concurrency: 1,
+      handler: (message) => {
+        seen.push(message);
+      },
+      onHandlerError: () => undefined,
+      onCommitError: () => undefined,
+    });
+    await engine.start();
+    adapter.assign(2);
+    adapter.deliver(2, [7, null]);
+    await flush();
+
+    expect(seen[0]).toMatchObject({ topic: TOPIC, partition: 2, offset: 7n, original: '2:7' });
+    await engine.stop();
+  });
+});
