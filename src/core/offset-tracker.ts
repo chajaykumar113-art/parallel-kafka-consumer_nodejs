@@ -55,6 +55,11 @@ export class OffsetTracker {
     return this.#head < this.#offsets.length ? this.#offsets[this.#head] : this.#highest + 1n;
   }
 
+  /** The highest offset tracked so far, or `undefined` while nothing is tracked. */
+  get highestTracked(): bigint | undefined {
+    return this.#highest;
+  }
+
   /** Tracked offsets that are not finished yet. */
   get unfinishedCount(): number {
     return this.#unfinished.size;

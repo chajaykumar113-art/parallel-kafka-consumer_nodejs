@@ -76,6 +76,15 @@ describe('OffsetTracker', () => {
     expect(tracker.committableOffset).toBe(big + 1n);
   });
 
+  it('reports the highest tracked offset', () => {
+    const tracker = new OffsetTracker();
+    expect(tracker.highestTracked).toBeUndefined();
+
+    trackAll(tracker, [5n, 7n]);
+    tracker.markDone(7n);
+    expect(tracker.highestTracked).toBe(7n);
+  });
+
   it('counts unfinished offsets', () => {
     const tracker = new OffsetTracker();
     trackAll(tracker, [1n, 2n, 3n]);
