@@ -5,23 +5,20 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "types": ["node"],
-
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
     "useUnknownInCatchVariables": true,
-
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
-
     "declaration": true,
     "sourceMap": true,
     "noEmit": true
   },
-  "include": ["src", "test", "examples", "*.config.ts"],
+  "include": ["src", "test", "examples", "*.config.ts", "benchmarks"],
   "exclude": ["test/package/fixture"]
 }
