@@ -3,10 +3,8 @@ import { Kafka, logLevel } from 'kafkajs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { KafkaJsAdapter, type KafkaJsMessage } from '../../src/adapters/kafkajs/kafkajs-adapter.js';
 import { Engine } from '../../src/core/engine.js';
+import { deleteTestTopics, kafkaConfig } from './kafka-env.js';
 
-const BROKERS = (process.env.KAFKA_BROKERS ?? 'localhost:9092,localhost:9094,localhost:9096').split(
-  ',',
-);
 const KEYS = 30;
 const EVENTS_PER_KEY = 10;
 const TOTAL = KEYS * EVENTS_PER_KEY;
@@ -27,11 +25,8 @@ async function waitFor(check: () => boolean, timeoutMs: number): Promise<void> {
 }
 
 describe('KafkaJS + Engine against a real cluster', () => {
-  const kafka = new Kafka({
-    clientId: 'pkc-integration',
-    brokers: BROKERS,
-    logLevel: logLevel.WARN,
-  });
+  const config = kafkaConfig('pkc-integration');
+  const kafka = new Kafka({ ...config, logLevel: logLevel.WARN });
   const topic = `pkc-it-${randomUUID()}`;
   const groupId = `pkc-it-group-${randomUUID()}`;
   // Creating clients does not connect, so cleanup is safe even if setup fails.
@@ -42,7 +37,13 @@ describe('KafkaJS + Engine against a real cluster', () => {
   beforeAll(async () => {
     await admin.connect();
     await admin.createTopics({
-      topics: [{ topic, numPartitions: 3, replicationFactor: Math.min(3, BROKERS.length) }],
+      topics: [
+        {
+          topic,
+          numPartitions: 3,
+          replicationFactor: Math.min(3, (config.brokers as string[]).length),
+        },
+      ],
       waitForLeaders: true,
     });
 
@@ -62,8 +63,10 @@ describe('KafkaJS + Engine against a real cluster', () => {
   afterAll(async () => {
     await consumer.disconnect();
     await producer.disconnect();
-    // The topic does not exist if setup failed before creating it; the real error is reported above.
-    await admin.deleteTopics({ topics: [topic] }).catch(() => undefined);
+    if (deleteTestTopics) {
+      // The topic does not exist if setup failed before creating it; the real error is reported above.
+      await admin.deleteTopics({ topics: [topic] }).catch(() => undefined);
+    }
     await admin.disconnect();
   });
 
