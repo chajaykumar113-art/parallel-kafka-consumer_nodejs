@@ -16,8 +16,6 @@ test/
   unit/          fast tests of the core, no Kafka needed
   integration/   tests against a real Kafka cluster
 examples/        runnable usage examples
-docs/
-  adr/           architecture decision records
 ```
 
 ## Development
