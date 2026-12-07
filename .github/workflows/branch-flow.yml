@@ -1,0 +1,32 @@
+name: branch-flow
+
+# Enforces the promotion path dev → staging → main:
+# a PR into staging must come from dev, and a PR into main must come from staging.
+# release-please opens its own release PRs into main; those are allowed too.
+
+on:
+  pull_request:
+    branches: [staging, main]
+
+permissions: {}
+
+jobs:
+  branch-flow:
+    name: branch-flow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the source branch
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+        run: |
+          echo "PR: $HEAD → $BASE"
+          if [ "$BASE" = "staging" ] && [ "$HEAD" != "dev" ]; then
+            echo "::error::PRs into staging must come from dev (got '$HEAD')."
+            exit 1
+          fi
+          if [ "$BASE" = "main" ] && [ "$HEAD" != "staging" ] && [[ "$HEAD" != release-please--* ]]; then
+            echo "::error::PRs into main must come from staging (got '$HEAD')."
+            exit 1
+          fi
+          echo "Allowed."
