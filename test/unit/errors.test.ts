@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CommitError,
+  DeadLetterError,
   HandlerError,
   ParallelConsumerError,
   ShutdownTimeoutError,
@@ -78,5 +79,22 @@ describe('ShutdownTimeoutError', () => {
     expect(err.unfinished).toBe(3);
     expect(err.message).toContain('waited 30000 ms, but 3 handler(s)');
     expect(err.message).toContain('run again after the next start');
+  });
+});
+
+describe('DeadLetterError', () => {
+  it('carries the position and says the commit waits for the DLQ write', () => {
+    const cause = new Error('topic does not exist');
+    const err = new DeadLetterError({ topic: 'order-events', partition: 1, offset: '9' }, cause);
+
+    expect(err).toBeInstanceOf(ParallelConsumerError);
+    expect(err).toMatchObject({
+      name: 'DeadLetterError',
+      topic: 'order-events',
+      partition: 1,
+      offset: '9',
+      cause,
+    });
+    expect(err.message).toContain('not committed until the message is stored');
   });
 });
