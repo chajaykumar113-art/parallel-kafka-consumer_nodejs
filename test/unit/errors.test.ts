@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { CommitError, HandlerError, ParallelConsumerError } from '../../src/errors.js';
+import {
+  CommitError,
+  HandlerError,
+  ParallelConsumerError,
+  ShutdownTimeoutError,
+} from '../../src/errors.js';
 
 describe('HandlerError', () => {
   it('carries the message position and the original error', () => {
@@ -61,5 +66,17 @@ describe('ParallelConsumerError', () => {
     const err = new ParallelConsumerError('commit failed', { cause: original });
 
     expect(err.cause).toBe(original);
+  });
+});
+
+describe('ShutdownTimeoutError', () => {
+  it('says how many handlers were still running and what happens to them', () => {
+    const err = new ShutdownTimeoutError(3, 30_000);
+
+    expect(err).toBeInstanceOf(ParallelConsumerError);
+    expect(err.name).toBe('ShutdownTimeoutError');
+    expect(err.unfinished).toBe(3);
+    expect(err.message).toContain('waited 30000 ms, but 3 handler(s)');
+    expect(err.message).toContain('run again after the next start');
   });
 });

@@ -78,3 +78,22 @@ export class CommitError extends ParallelConsumerError {
     this.name = 'CommitError';
   }
 }
+
+/**
+ * stop() reached its time limit (shutdownTimeoutMs) while handlers were still running.
+ * Those messages are not committed, so they run again after the next start; nothing is lost.
+ */
+export class ShutdownTimeoutError extends ParallelConsumerError {
+  /** How many handlers were still running when stop() gave up waiting. */
+  readonly unfinished: number;
+
+  constructor(unfinished: number, timeoutMs: number) {
+    super(
+      `stop() waited ${String(timeoutMs)} ms, but ${String(unfinished)} handler(s) were still running. ` +
+        'Their messages are not committed and run again after the next start. ' +
+        'If your handlers need longer to finish, raise shutdownTimeoutMs.',
+    );
+    this.name = 'ShutdownTimeoutError';
+    this.unfinished = unfinished;
+  }
+}
