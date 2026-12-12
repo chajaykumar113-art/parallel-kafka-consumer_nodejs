@@ -2,8 +2,9 @@
 
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
-> **Status: early development. Not usable yet.** The engine and the KafkaJS adapter are built and
-> tested against a real cluster; the public API is not published yet.
+> **Status: pre-release, not on npm yet.** The API below works and is tested against a real Kafka
+> cluster. Retries, backpressure and a dead-letter queue are being added before the first release;
+> see [Current limitations](#current-limitations).
 
 ## Why
 
@@ -22,6 +23,82 @@ you need:
 
 Delivery is at-least-once: after a crash some messages can run again, so handlers should be
 idempotent.
+
+## Quick start
+
+Requires Node.js 22 or newer and [KafkaJS](https://kafka.js.org) 2.x (you bring your own).
+
+```ts
+import { Kafka } from 'kafkajs';
+import { ParallelConsumer } from 'parallel-kafka-consumer';
+
+const kafka = new Kafka({ clientId: 'order-service', brokers: ['localhost:9092'] });
+const consumer = kafka.consumer({ groupId: 'order-service' });
+await consumer.connect();
+await consumer.subscribe({ topics: ['order-events'] });
+
+// Before: await consumer.run({ eachMessage: async ({ topic, partition, message }) => { ... } })
+const parallel = new ParallelConsumer(consumer, { concurrency: 50 });
+
+parallel.on('error', (error) => console.error(error.message, error.cause));
+
+await parallel.run(async ({ topic, partition, message }) => {
+  await handleOrder(JSON.parse(message.value!.toString()));
+});
+
+process.on('SIGTERM', () => void parallel.stop()); // finish in-flight work, commit, stop
+```
+
+Your handler receives the same `{ topic, partition, message }` as KafkaJS `eachMessage`, so existing
+handlers work unchanged. Keep your connection, TLS and subscriptions as they are; just don't call
+`consumer.run` yourself. A runnable version is in [examples/quick-start.ts](examples/quick-start.ts).
+
+**Messages need a key** for ordering: events of one order must share a key such as the order id.
+Messages without a key have no order to keep and run fully in parallel.
+
+## API
+
+### `new ParallelConsumer(consumer, options?)`
+
+`consumer` is a KafkaJS consumer, connected and subscribed. Options, all optional:
+
+| Option             | Default | Meaning                                                                                                           |
+| ------------------ | ------- | ----------------------------------------------------------------------------------------------------------------- |
+| `concurrency`      | `10`    | Messages processed at the same time, across all partitions. Set it close to what your database or API can handle. |
+| `commitIntervalMs` | `5000`  | How often finished progress is committed to Kafka.                                                                |
+
+Invalid options throw a `ParallelConsumerError` that says what is wrong and how to fix it.
+
+### `parallel.run(handler)`
+
+Starts consuming. Resolves once the consumer is running. Call it once.
+
+### `parallel.stop()`
+
+Stops fetching, waits for in-flight messages, commits, and stops the KafkaJS consumer. Disconnect
+the consumer afterwards as usual.
+
+### Errors
+
+Listen with `parallel.on('error', (error) => ...)`. Without a listener, errors become process
+warnings instead of crashing the process.
+
+| Error          | When                                                                                                                                                                    |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HandlerError` | Your handler threw. Has `topic`, `partition`, `offset` and the original error in `cause`; never the message contents. The commit point does not move past this message. |
+| `CommitError`  | A commit to Kafka failed. The same offsets are retried on the next commit.                                                                                              |
+
+All errors extend `ParallelConsumerError`.
+
+## Current limitations
+
+Being fixed before the first release:
+
+- **No retries yet.** When a handler fails, the error is reported and the commit point holds, so the
+  message is processed again after a restart, but the key's next messages continue meanwhile.
+- **No backpressure yet.** Very large backlogs are held in memory.
+- **No dead-letter queue yet.**
+- **KafkaJS only** for now; other clients come later.
 
 ## How it works
 
