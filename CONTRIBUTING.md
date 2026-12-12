@@ -14,26 +14,49 @@ npm test      # unit tests, no Kafka needed
 
 All scripts are listed in the [README](README.md#development).
 
+## How to contribute
+
+1. **Fork** the repository and clone your fork.
+2. Create a branch from `dev`: `git switch -c fix/short-description origin/dev`.
+3. Make your change with tests, and run the checks below.
+4. Push to your fork and open a **pull request into `dev`**. Pull requests into `staging` or
+   `main` from anything else are rejected automatically.
+5. A maintainer reviews it. Every change needs an approving review from a code owner, all review
+   conversations resolved, and all checks green before it can be merged.
+
+Use a Conventional Commit title for the pull request (for example `fix(core): commit after retry`):
+it becomes the subject of the merge commit.
+
 ## Branch flow
 
 ```
-dev ──PR──► staging ──PR──► main
+your fork ──PR──► dev ──PR──► staging ──PR──► main
 ```
 
-| Branch    | Purpose                                             | How changes get in                        |
-| --------- | --------------------------------------------------- | ----------------------------------------- |
-| `dev`     | Daily work                                          | Direct commits (no force push, no delete) |
-| `staging` | Release candidate, checked before it reaches `main` | **Only** a pull request from `dev`        |
-| `main`    | Stable; releases are cut from here                  | **Only** a pull request from `staging`    |
+| Branch    | Purpose                                             | How changes get in                                  |
+| --------- | --------------------------------------------------- | --------------------------------------------------- |
+| `dev`     | Integration of all changes                          | Pull request (maintainers may also commit directly) |
+| `staging` | Release candidate, checked before it reaches `main` | **Only** a pull request from `dev`                  |
+| `main`    | Stable; releases are cut from here                  | **Only** a pull request from `staging`              |
 
-Rules, enforced by GitHub rulesets and the `branch-flow` check:
+Enforced by GitHub rulesets on every branch:
 
-- No direct pushes to `staging` or `main`.
-- Pull requests are merged with **"Create a merge commit"**. Squash and rebase are disabled: every
-  commit must reach `main` unchanged, because the changelog is built from them.
-- A pull request needs `checks (node 22)`, `checks (node 24)` and `branch-flow` to pass.
+- No force pushes and no branch deletion.
+- A pull request needs an approving review from a code owner (see `.github/CODEOWNERS`); a new
+  push dismisses earlier approvals, and every review conversation must be resolved.
+- Merged with **"Create a merge commit"** only. Squash and rebase are disabled: every commit must
+  reach `main` unchanged, because the changelog is built from them.
+- Required checks:
 
-After a merge into `main`, bring `dev` up to date:
+  | Check                                  | What it verifies                                                      |
+  | -------------------------------------- | --------------------------------------------------------------------- |
+  | `checks (node 22)`, `checks (node 24)` | Format, lint, types, unit tests, build, package checks, smoke test    |
+  | `commit-messages`                      | Every commit (and, into `dev`, the PR title) is a Conventional Commit |
+  | `branch-flow`                          | PRs into `staging` come from `dev`; PRs into `main` from `staging`    |
+
+- Release tags (`v*`) cannot be moved or deleted.
+
+After a merge into `main`, maintainers bring `dev` up to date:
 
 ```bash
 git switch dev

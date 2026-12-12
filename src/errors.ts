@@ -28,15 +28,16 @@ export interface MessagePosition {
 export interface AttemptDetails {
   /** 1 for the first try, 2 for the first retry, and so on. */
   readonly attempt: number;
-  /** Whether the message will be tried again. False only while stopping. */
+  /** Whether the message will be tried again. False on its last attempt and while stopping. */
   readonly willRetry: boolean;
 }
 
 /**
  * Your handler threw or rejected for one message. The original error is in `cause`.
  *
- * The message is retried with backoff until it succeeds, and the commit point does not move past
- * it meanwhile, so it is never skipped. Other messages of the same key wait for it.
+ * The message is retried with backoff until it succeeds or reaches retry.maxAttempts (then it goes
+ * to the dead-letter queue). The commit point does not move past it meanwhile, so it is never
+ * skipped. Other messages of the same key wait for it.
  */
 export class HandlerError extends ParallelConsumerError {
   readonly topic: string;
@@ -52,7 +53,7 @@ export class HandlerError extends ParallelConsumerError {
   ) {
     const next = details.willRetry
       ? 'It will be retried.'
-      : 'It is not retried now (stopping) and runs again after a restart.';
+      : 'It is not retried: it goes to the dead-letter queue, or runs again after a restart if the consumer is stopping.';
     super(
       `The handler failed for ${position.topic}[${String(position.partition)}] at offset ${position.offset} ` +
         `(attempt ${String(details.attempt)}). ${next} See \`cause\` for the original error.`,
@@ -76,5 +77,47 @@ export class CommitError extends ParallelConsumerError {
       { cause },
     );
     this.name = 'CommitError';
+  }
+}
+
+/**
+ * stop() reached its time limit (shutdownTimeoutMs) while handlers were still running.
+ * Those messages are not committed, so they run again after the next start; nothing is lost.
+ */
+export class ShutdownTimeoutError extends ParallelConsumerError {
+  /** How many handlers were still running when stop() gave up waiting. */
+  readonly unfinished: number;
+
+  constructor(unfinished: number, timeoutMs: number) {
+    super(
+      `stop() waited ${String(timeoutMs)} ms, but ${String(unfinished)} handler(s) were still running. ` +
+        'Their messages are not committed and run again after the next start. ' +
+        'If your handlers need longer to finish, raise shutdownTimeoutMs.',
+    );
+    this.name = 'ShutdownTimeoutError';
+    this.unfinished = unfinished;
+  }
+}
+
+/**
+ * Writing a message to the dead-letter queue failed. The write is retried with backoff, and the
+ * commit point does not move past the message until it is safely stored.
+ */
+export class DeadLetterError extends ParallelConsumerError {
+  readonly topic: string;
+  readonly partition: number;
+  readonly offset: string;
+
+  constructor(position: MessagePosition, cause: unknown) {
+    super(
+      `Writing ${position.topic}[${String(position.partition)}] offset ${position.offset} to the dead-letter queue failed. ` +
+        'It is retried, and the offset is not committed until the message is stored. ' +
+        'Check that the DLQ topic exists and the producer is connected. See `cause` for the original error.',
+      { cause },
+    );
+    this.name = 'DeadLetterError';
+    this.topic = position.topic;
+    this.partition = position.partition;
+    this.offset = position.offset;
   }
 }
