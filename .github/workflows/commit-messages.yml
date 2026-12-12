@@ -1,0 +1,37 @@
+name: commit-messages
+
+# Checks that every commit in a pull request follows Conventional Commits, so the changelog and
+# version bumps stay correct even for contributors who did not install the local commit hook.
+# For pull requests into dev, the title is checked too (it becomes the merge commit's subject line).
+
+on:
+  pull_request:
+    branches: [dev, staging, main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  commit-messages:
+    name: commit-messages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check commit messages
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: npx --no -- commitlint --from "$BASE" --to "$HEAD" --verbose
+      - name: Check the pull request title
+        if: github.base_ref == 'dev'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s' "$TITLE" | npx --no -- commitlint --verbose
