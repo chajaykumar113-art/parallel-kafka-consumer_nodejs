@@ -1,0 +1,210 @@
+import type { ConsumerRunConfig, EachBatchPayload, KafkaMessage } from 'kafkajs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { KafkaJsConsumer } from '../../src/adapters/kafkajs/kafkajs-adapter.js';
+import {
+  CommitError,
+  HandlerError,
+  ParallelConsumer,
+  ParallelConsumerError,
+  type MessagePayload,
+} from '../../src/index.js';
+
+const TOPIC = 'order-events';
+const EVENTS = { GROUP_JOIN: 'consumer.group_join', REBALANCING: 'consumer.rebalancing' } as const;
+
+type Listener = (event: { payload: { memberAssignment: Record<string, number[]> } }) => void;
+
+/** A KafkaJS consumer stand-in: the test delivers batches and sees commits. */
+function fakeConsumer() {
+  const listeners = new Map<string, Listener>();
+  let runConfig: ConsumerRunConfig | undefined;
+  const commits: unknown[] = [];
+  let failCommit = false;
+  let stopped = false;
+
+  const consumer = {
+    events: EVENTS,
+    on: (event: string, listener: Listener) => {
+      listeners.set(event, listener);
+      return () => listeners.delete(event);
+    },
+    run: (config: ConsumerRunConfig) => {
+      runConfig = config;
+      return Promise.resolve();
+    },
+    commitOffsets: (offsets: unknown) => {
+      if (failCommit) {
+        return Promise.reject(new Error('coordinator not available'));
+      }
+      commits.push(offsets);
+      return Promise.resolve();
+    },
+    pause: () => undefined,
+    resume: () => undefined,
+    stop: () => {
+      stopped = true;
+      return Promise.resolve();
+    },
+  } as unknown as KafkaJsConsumer;
+
+  const assign = (...partitions: number[]): void => {
+    listeners.get(EVENTS.GROUP_JOIN)?.({ payload: { memberAssignment: { [TOPIC]: partitions } } });
+  };
+
+  const message = (offset: string, key: string): KafkaMessage => ({
+    offset,
+    key: Buffer.from(key),
+    value: Buffer.from(`{"orderId":"${key}"}`),
+    timestamp: '0',
+    attributes: 0,
+    headers: {},
+  });
+
+  const deliver = async (partition: number, messages: KafkaMessage[]): Promise<void> => {
+    const payload = {
+      batch: { topic: TOPIC, partition, messages },
+      isRunning: () => true,
+      isStale: () => false,
+    } as unknown as EachBatchPayload;
+    await runConfig?.eachBatch?.(payload);
+  };
+
+  return {
+    consumer,
+    assign,
+    message,
+    deliver,
+    commits,
+    setFailCommit: (value: boolean) => {
+      failCommit = value;
+    },
+    isStopped: () => stopped,
+  };
+}
+
+const flush = (): Promise<void> =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
+describe('ParallelConsumer', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('gives the handler the same payload as KafkaJS eachMessage', async () => {
+    const fake = fakeConsumer();
+    const seen: MessagePayload[] = [];
+    const parallel = new ParallelConsumer(fake.consumer);
+    await parallel.run((payload) => {
+      seen.push(payload);
+    });
+
+    fake.assign(0);
+    const message = fake.message('5', '123');
+    await fake.deliver(0, [message]);
+    await flush();
+
+    expect(seen).toEqual([{ topic: TOPIC, partition: 0, message }]);
+    await parallel.stop();
+  });
+
+  it('commits finished work and stops the consumer on stop()', async () => {
+    const fake = fakeConsumer();
+    const parallel = new ParallelConsumer(fake.consumer);
+    await parallel.run(() => undefined);
+    fake.assign(0);
+    await fake.deliver(0, [fake.message('0', 'a'), fake.message('1', 'b')]);
+    await flush();
+
+    await parallel.stop();
+
+    expect(fake.commits).toEqual([[{ topic: TOPIC, partition: 0, offset: '2' }]]);
+    expect(fake.isStopped()).toBe(true);
+  });
+
+  it('uses safe defaults when no options are given', () => {
+    expect(() => new ParallelConsumer(fakeConsumer().consumer)).not.toThrow();
+  });
+
+  it.each([0, -3, 2.5, Number.NaN])('explains what is wrong with concurrency %s', (concurrency) => {
+    expect(() => new ParallelConsumer(fakeConsumer().consumer, { concurrency })).toThrow(
+      /options\.concurrency must be a whole number of at least 1/,
+    );
+  });
+
+  it('explains what is wrong with commitIntervalMs', () => {
+    expect(() => new ParallelConsumer(fakeConsumer().consumer, { commitIntervalMs: -1 })).toThrow(
+      /options\.commitIntervalMs must be a positive number/,
+    );
+  });
+
+  it('explains a missing or wrong consumer', () => {
+    expect(() => new ParallelConsumer(undefined as unknown as KafkaJsConsumer)).toThrow(
+      /must be a KafkaJS consumer/,
+    );
+  });
+
+  it('rejects a missing handler and a second run()', async () => {
+    const parallel = new ParallelConsumer(fakeConsumer().consumer);
+
+    await expect(parallel.run(undefined as unknown as () => void)).rejects.toThrow(
+      /needs a handler function/,
+    );
+    await parallel.run(() => undefined);
+    await expect(parallel.run(() => undefined)).rejects.toThrow(/already called/);
+    await parallel.stop();
+  });
+
+  it('reports a failed handler as a HandlerError with position but no message contents', async () => {
+    const fake = fakeConsumer();
+    const errors: unknown[] = [];
+    const parallel = new ParallelConsumer(fake.consumer);
+    parallel.on('error', (error) => errors.push(error));
+    const boom = new Error('payment API down');
+    await parallel.run(() => {
+      throw boom;
+    });
+
+    fake.assign(0);
+    await fake.deliver(0, [fake.message('7', 'secret-customer-123')]);
+    await flush();
+
+    const error = errors[0] as HandlerError;
+    expect(error).toBeInstanceOf(HandlerError);
+    expect(error).toBeInstanceOf(ParallelConsumerError);
+    expect(error).toMatchObject({ topic: TOPIC, partition: 0, offset: '7', cause: boom });
+    expect(error.message).not.toContain('secret-customer-123');
+  });
+
+  it('reports a failed commit as a CommitError', async () => {
+    const fake = fakeConsumer();
+    const errors: unknown[] = [];
+    const parallel = new ParallelConsumer(fake.consumer);
+    parallel.on('error', (error) => errors.push(error));
+    await parallel.run(() => undefined);
+    fake.assign(0);
+    await fake.deliver(0, [fake.message('0', 'a')]);
+    await flush();
+
+    fake.setFailCommit(true);
+    await parallel.stop();
+
+    expect(errors[0]).toBeInstanceOf(CommitError);
+  });
+
+  it('warns instead of crashing when nobody listens for errors', async () => {
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
+    const fake = fakeConsumer();
+    const parallel = new ParallelConsumer(fake.consumer);
+    await parallel.run(() => {
+      throw new Error('boom');
+    });
+
+    fake.assign(0);
+    await fake.deliver(0, [fake.message('1', 'a')]);
+    await flush();
+
+    expect(warn).toHaveBeenCalledWith(expect.any(HandlerError));
+  });
+});
