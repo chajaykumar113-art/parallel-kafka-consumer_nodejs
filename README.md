@@ -3,7 +3,7 @@
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
 > **Status: pre-release, not on npm yet.** The API below works and is tested against a real Kafka
-> cluster. A dead-letter queue and graceful-shutdown limits are being added before the first release;
+> cluster. A dead-letter queue is being added before the first release;
 > see [Current limitations](#current-limitations).
 
 ## Why
@@ -69,6 +69,7 @@ Messages without a key have no order to keep and run fully in parallel.
 | `maxBufferedMessages`  | `10000` | The most messages held in memory, queued or running. When full, fetching pauses until half are done, so memory stays bounded however large the backlog is. Must be at least `concurrency`. |
 | `retry.initialDelayMs` | `1000`  | Wait before the first retry of a failed message.                                                                                                                                           |
 | `retry.maxDelayMs`     | `30000` | The longest wait between retries. Waits double after each failure up to this value, with random jitter.                                                                                    |
+| `shutdownTimeoutMs`    | `30000` | The longest `stop()` waits for running handlers. Unfinished messages are not committed and run again after the next start.                                                                 |
 
 Invalid options throw a `ParallelConsumerError` that says what is wrong and how to fix it.
 
@@ -78,8 +79,20 @@ Starts consuming. Resolves once the consumer is running. Call it once.
 
 ### `parallel.stop()`
 
-Stops fetching, waits for in-flight messages, commits, and stops the KafkaJS consumer. Disconnect
-the consumer afterwards as usual.
+Stops gracefully, for example on `SIGTERM` during a deploy:
+
+1. Fetching pauses and waiting retries are cancelled.
+2. Queued messages are not started; they run again after the next start.
+3. Running handlers get up to `shutdownTimeoutMs` to finish.
+4. Finished work is committed and the KafkaJS consumer stops.
+
+If handlers are still running after the time limit, `stop()` returns anyway and emits a
+`ShutdownTimeoutError`; their messages are not committed, so nothing is lost. Calling `stop()`
+twice is safe. Disconnect the consumer afterwards as usual.
+
+KafkaJS's own `consumer.stop()` waits for its current fetch, up to `maxWaitTimeInMs` (5 s by
+default). For faster stops, create the consumer with a lower value, for example
+`kafka.consumer({ groupId, maxWaitTimeInMs: 1000 })`.
 
 ### When your handler fails
 
@@ -93,10 +106,11 @@ skips it. `stop()` cancels waiting retries; those messages run again after the n
 Listen with `parallel.on('error', (error) => ...)`. Without a listener, errors become process
 warnings instead of crashing the process.
 
-| Error          | When                                                                                                                                                                                                                                          |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HandlerError` | Your handler threw. Has `topic`, `partition`, `offset`, `attempt`, `willRetry` and the original error in `cause`; never the message contents. The message is retried until it succeeds, and the commit point does not move past it meanwhile. |
-| `CommitError`  | A commit to Kafka failed. The same offsets are retried on the next commit.                                                                                                                                                                    |
+| Error                  | When                                                                                                                                                                                                                                          |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HandlerError`         | Your handler threw. Has `topic`, `partition`, `offset`, `attempt`, `willRetry` and the original error in `cause`; never the message contents. The message is retried until it succeeds, and the commit point does not move past it meanwhile. |
+| `CommitError`          | A commit to Kafka failed. The same offsets are retried on the next commit.                                                                                                                                                                    |
+| `ShutdownTimeoutError` | `stop()` reached `shutdownTimeoutMs` with handlers still running. Has `unfinished` (how many). Their messages run again after the next start.                                                                                                 |
 
 All errors extend `ParallelConsumerError`.
 
