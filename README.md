@@ -3,7 +3,7 @@
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
 > **Status: pre-release, not on npm yet.** The API below works and is tested against a real Kafka
-> cluster. Retries and a dead-letter queue are being added before the first release;
+> cluster. A dead-letter queue and graceful-shutdown limits are being added before the first release;
 > see [Current limitations](#current-limitations).
 
 ## Why
@@ -62,11 +62,13 @@ Messages without a key have no order to keep and run fully in parallel.
 
 `consumer` is a KafkaJS consumer, connected and subscribed. Options, all optional:
 
-| Option                | Default | Meaning                                                                                                                                                                                    |
-| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `concurrency`         | `10`    | Messages processed at the same time, across all partitions. Set it close to what your database or API can handle.                                                                          |
-| `commitIntervalMs`    | `5000`  | How often finished progress is committed to Kafka.                                                                                                                                         |
-| `maxBufferedMessages` | `10000` | The most messages held in memory, queued or running. When full, fetching pauses until half are done, so memory stays bounded however large the backlog is. Must be at least `concurrency`. |
+| Option                 | Default | Meaning                                                                                                                                                                                    |
+| ---------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `concurrency`          | `10`    | Messages processed at the same time, across all partitions. Set it close to what your database or API can handle.                                                                          |
+| `commitIntervalMs`     | `5000`  | How often finished progress is committed to Kafka.                                                                                                                                         |
+| `maxBufferedMessages`  | `10000` | The most messages held in memory, queued or running. When full, fetching pauses until half are done, so memory stays bounded however large the backlog is. Must be at least `concurrency`. |
+| `retry.initialDelayMs` | `1000`  | Wait before the first retry of a failed message.                                                                                                                                           |
+| `retry.maxDelayMs`     | `30000` | The longest wait between retries. Waits double after each failure up to this value, with random jitter.                                                                                    |
 
 Invalid options throw a `ParallelConsumerError` that says what is wrong and how to fix it.
 
@@ -79,15 +81,22 @@ Starts consuming. Resolves once the consumer is running. Call it once.
 Stops fetching, waits for in-flight messages, commits, and stops the KafkaJS consumer. Disconnect
 the consumer afterwards as usual.
 
+### When your handler fails
+
+A failed message is retried with backoff (1 s, 2 s, 4 s … up to 30 s, with jitter) until it
+succeeds. Meanwhile its key waits, so events of that key never run out of order, and other keys
+keep running. The commit point stays before the failing message, so a crash or restart never
+skips it. `stop()` cancels waiting retries; those messages run again after the next start.
+
 ### Errors
 
 Listen with `parallel.on('error', (error) => ...)`. Without a listener, errors become process
 warnings instead of crashing the process.
 
-| Error          | When                                                                                                                                                                    |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `HandlerError` | Your handler threw. Has `topic`, `partition`, `offset` and the original error in `cause`; never the message contents. The commit point does not move past this message. |
-| `CommitError`  | A commit to Kafka failed. The same offsets are retried on the next commit.                                                                                              |
+| Error          | When                                                                                                                                                                                                                                          |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HandlerError` | Your handler threw. Has `topic`, `partition`, `offset`, `attempt`, `willRetry` and the original error in `cause`; never the message contents. The message is retried until it succeeds, and the commit point does not move past it meanwhile. |
+| `CommitError`  | A commit to Kafka failed. The same offsets are retried on the next commit.                                                                                                                                                                    |
 
 All errors extend `ParallelConsumerError`.
 
@@ -95,9 +104,9 @@ All errors extend `ParallelConsumerError`.
 
 Being fixed before the first release:
 
-- **No retries yet.** When a handler fails, the error is reported and the commit point holds, so the
-  message is processed again after a restart, but the key's next messages continue meanwhile.
-- **No dead-letter queue yet.**
+- **No dead-letter queue yet.** A message that always fails is retried forever. Its key waits and
+  one concurrency slot stays busy with it; other keys keep running. Giving up after a number of
+  attempts comes together with the dead-letter queue.
 - **KafkaJS only** for now; other clients come later.
 
 ## How it works
