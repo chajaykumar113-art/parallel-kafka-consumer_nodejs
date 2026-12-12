@@ -6,6 +6,7 @@ import type {
   OffsetToCommit,
   TopicPartition,
 } from '../../../src/core/client-adapter.js';
+import type { DeadLetterRecord, DeadLetterSink } from '../../../src/core/dead-letter.js';
 import { Engine, type AttemptInfo, type EngineOptions } from '../../../src/core/engine.js';
 import { ParallelConsumerError } from '../../../src/errors.js';
 
@@ -63,6 +64,25 @@ class FakeAdapter implements ClientAdapter {
         original: `${String(partition)}:${String(offset)}`,
       })),
     );
+  }
+}
+
+/** A DLQ stand-in: records what is sent; can fail a number of writes first. */
+class FakeSink implements DeadLetterSink {
+  readonly records: DeadLetterRecord[] = [];
+  failWrites = 0;
+
+  send(record: DeadLetterRecord): Promise<void> {
+    if (this.failWrites > 0) {
+      this.failWrites--;
+      return Promise.reject(new Error('dlq topic not available'));
+    }
+    this.records.push(record);
+    return Promise.resolve();
+  }
+
+  get summary(): string[] {
+    return this.records.map((r) => `${String(r.message.offset)}:${r.reason}:${String(r.attempts)}`);
   }
 }
 
@@ -584,6 +604,178 @@ describe('Engine', () => {
             onCommitError: () => undefined,
           }),
       ).toThrow(ParallelConsumerError);
+    });
+  });
+
+  describe('dead-letter queue', () => {
+    const boom = new Error('poison message');
+    const failTimes = async (
+      fail: (id: string, e: Error) => Promise<void>,
+      id: string,
+      n: number,
+    ) => {
+      for (let i = 0; i < n; i++) {
+        await fail(id, boom);
+      }
+    };
+
+    it('sends a message to the DLQ after maxAttempts and moves the commit past it', async () => {
+      const sink = new FakeSink();
+      const { adapter, fail, engine, commitsFor, attempts } = await setup({
+        deadLetter: sink,
+        maxAttempts: 3,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      await failTimes(fail, '2:0', 3);
+      await engine.commit();
+
+      expect(sink.summary).toEqual(['0:failed:3']);
+      expect(sink.records[0]?.error).toBe(boom);
+      expect(attempts.map((a) => a.willRetry)).toEqual([true, true, false]);
+      expect(commitsFor(2).at(-1)).toBe(1n); // safely in the DLQ, so it counts as finished
+    });
+
+    it('parks the key: its later messages follow to the DLQ without running', async () => {
+      const sink = new FakeSink();
+      const { adapter, started, fail, finish, engine, commitsFor } = await setup({
+        deadLetter: sink,
+        maxAttempts: 2,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'a'], [3, 'a']);
+
+      await failTimes(fail, '2:0', 2);
+      await finish('2:1');
+      await engine.commit();
+
+      expect(sink.summary).toEqual(['0:failed:2', '2:parked:0', '3:parked:0']); // in order
+      expect(started).not.toContain('2:2');
+      expect(started).not.toContain('2:3');
+      expect(commitsFor(2).at(-1)).toBe(4n);
+    });
+
+    it('keeps running later messages of the key with onKeyFailure "continue"', async () => {
+      const sink = new FakeSink();
+      const { adapter, started, fail } = await setup({
+        deadLetter: sink,
+        maxAttempts: 1,
+        onKeyFailure: 'continue',
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'a']);
+
+      await fail('2:0', boom);
+
+      expect(sink.summary).toEqual(['0:failed:1']);
+      expect(started).toContain('2:1');
+    });
+
+    it('retries a failed DLQ write and holds the commit until it is stored', async () => {
+      const sink = new FakeSink();
+      sink.failWrites = 2;
+      const dlqErrors: unknown[] = [];
+      const { adapter, fail, engine, commitsFor } = await setup({
+        deadLetter: sink,
+        maxAttempts: 1,
+        onDeadLetterError: (error) => dlqErrors.push(error),
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      await fail('2:0', boom);
+      await engine.commit();
+
+      expect(dlqErrors).toHaveLength(2);
+      expect(sink.summary).toEqual(['0:failed:1']); // stored on the third try
+      expect(commitsFor(2).at(-1)).toBe(1n);
+    });
+
+    it('holds the commit when stopping interrupts a failing DLQ write', async () => {
+      const sink = new FakeSink();
+      sink.failWrites = Number.POSITIVE_INFINITY;
+      const waitUntilAborted = (_ms: number, signal: AbortSignal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            reject(new Error('aborted'));
+          });
+        });
+      const { adapter, fail, engine, commitsFor } = await setup({
+        deadLetter: sink,
+        maxAttempts: 1,
+        sleep: waitUntilAborted,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+      await fail('2:0', boom); // now waiting to retry the DLQ write
+
+      await engine.stop();
+
+      expect(sink.records).toEqual([]);
+      expect(commitsFor(2).at(-1)).toBe(0n); // never committed before it is in the DLQ
+    });
+
+    it('releases a parked key when the partition is reassigned', async () => {
+      const sink = new FakeSink();
+      const { adapter, started, fail } = await setup({ deadLetter: sink, maxAttempts: 1 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+      await fail('2:0', boom); // key a parked
+
+      adapter.assign(); // rebalance: lost
+      adapter.assign(2); // and given back: fresh state
+      adapter.deliver(2, [5, 'a']);
+
+      expect(started).toContain('2:5'); // runs normally again
+    });
+
+    it('reports every message written to the DLQ', async () => {
+      const sink = new FakeSink();
+      const events: string[] = [];
+      const { adapter, fail, finish } = await setup({
+        deadLetter: sink,
+        maxAttempts: 1,
+        onDeadLetter: (info) => events.push(`${String(info.message.offset)}:${info.reason}`),
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'a']);
+      await fail('2:0', boom);
+      await finish();
+
+      expect(events).toEqual(['0:failed', '1:parked']);
+    });
+
+    it('defaults to 5 attempts when a DLQ is set', async () => {
+      const sink = new FakeSink();
+      const { adapter, fail } = await setup({ deadLetter: sink });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      await failTimes(fail, '2:0', 4);
+      expect(sink.records).toEqual([]);
+      await fail('2:0', boom);
+      expect(sink.summary).toEqual(['0:failed:5']);
+    });
+
+    it('refuses a limited maxAttempts without a DLQ, and invalid values', () => {
+      const make = (extra: Partial<EngineOptions>) =>
+        new Engine({
+          adapter: new FakeAdapter(),
+          concurrency: 1,
+          handler: () => undefined,
+          onHandlerError: () => undefined,
+          onCommitError: () => undefined,
+          ...extra,
+        });
+
+      expect(() => make({ maxAttempts: 3 })).toThrow(/needs a dead-letter queue/);
+      expect(() => make({ maxAttempts: 0, deadLetter: new FakeSink() })).toThrow(
+        ParallelConsumerError,
+      );
+      expect(() => make({ maxAttempts: 2.5, deadLetter: new FakeSink() })).toThrow(
+        ParallelConsumerError,
+      );
     });
   });
 
