@@ -12,6 +12,7 @@ export {
   CommitError,
   HandlerError,
   ParallelConsumerError,
+  ShutdownTimeoutError,
   type AttemptDetails,
   type MessagePosition,
 } from './errors.js';

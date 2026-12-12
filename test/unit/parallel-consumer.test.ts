@@ -6,6 +6,7 @@ import {
   HandlerError,
   ParallelConsumer,
   ParallelConsumerError,
+  ShutdownTimeoutError,
   type MessagePayload,
 } from '../../src/index.js';
 
@@ -151,6 +152,29 @@ describe('ParallelConsumer', () => {
       () =>
         new ParallelConsumer(fakeConsumer().consumer, { concurrency: 5, maxBufferedMessages: 5 }),
     ).not.toThrow();
+  });
+
+  it('explains an invalid shutdown time limit', () => {
+    expect(() => new ParallelConsumer(fakeConsumer().consumer, { shutdownTimeoutMs: -5 })).toThrow(
+      /options\.shutdownTimeoutMs must be zero or a positive number/,
+    );
+  });
+
+  it('reports a ShutdownTimeoutError when a handler hangs during stop()', async () => {
+    const fake = fakeConsumer();
+    const errors: unknown[] = [];
+    const parallel = new ParallelConsumer(fake.consumer, { shutdownTimeoutMs: 20 });
+    parallel.on('error', (error) => errors.push(error));
+    await parallel.run(() => new Promise<void>(() => undefined)); // never finishes
+
+    fake.assign(0);
+    await fake.deliver(0, [fake.message('0', 'a')]);
+    await flush();
+    await parallel.stop();
+
+    expect(errors).toEqual([expect.any(ShutdownTimeoutError)]);
+    expect((errors[0] as ShutdownTimeoutError).unfinished).toBe(1);
+    expect(fake.isStopped()).toBe(true);
   });
 
   it('explains a missing or wrong consumer', () => {

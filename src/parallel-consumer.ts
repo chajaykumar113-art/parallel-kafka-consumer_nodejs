@@ -7,7 +7,12 @@ import {
 import type { ConsumedMessage } from './core/client-adapter.js';
 import { Engine } from './core/engine.js';
 import { RetryPolicy } from './core/retry.js';
-import { CommitError, HandlerError, ParallelConsumerError } from './errors.js';
+import {
+  CommitError,
+  HandlerError,
+  ParallelConsumerError,
+  ShutdownTimeoutError,
+} from './errors.js';
 
 /** What your handler receives: the same payload as KafkaJS `eachMessage`. */
 export type MessagePayload = KafkaJsMessage;
@@ -36,11 +41,16 @@ export interface ParallelConsumerOptions {
     readonly initialDelayMs?: number;
     readonly maxDelayMs?: number;
   };
+  /**
+   * The longest stop() waits for running handlers, in milliseconds. After that it commits what is
+   * finished and stops; unfinished messages run again after the next start. Default: 30,000.
+   */
+  readonly shutdownTimeoutMs?: number;
 }
 
 /** Events emitted by {@link ParallelConsumer}. */
 export interface ParallelConsumerEvents {
-  error: [error: HandlerError | CommitError];
+  error: [error: HandlerError | CommitError | ShutdownTimeoutError];
 }
 
 const DEFAULTS = {
@@ -48,6 +58,7 @@ const DEFAULTS = {
   commitIntervalMs: 5000,
   maxBufferedMessages: 10_000,
   retry: { initialDelayMs: 1000, maxDelayMs: 30_000 },
+  shutdownTimeoutMs: 30_000,
 } as const;
 
 interface ResolvedOptions {
@@ -55,6 +66,7 @@ interface ResolvedOptions {
   readonly commitIntervalMs: number;
   readonly maxBufferedMessages: number;
   readonly retry: { readonly initialDelayMs: number; readonly maxDelayMs: number };
+  readonly shutdownTimeoutMs: number;
 }
 
 function validate(options: ParallelConsumerOptions): ResolvedOptions {
@@ -85,6 +97,12 @@ function validate(options: ParallelConsumerOptions): ResolvedOptions {
       `options.maxBufferedMessages must be a whole number of at least concurrency (${String(merged.concurrency)}), ` +
         `but got ${String(merged.maxBufferedMessages)}. A smaller buffer would pause fetching before all ` +
         'concurrency slots can be used. Leave it out to use the default of 10,000.',
+    );
+  }
+  if (!Number.isFinite(merged.shutdownTimeoutMs) || merged.shutdownTimeoutMs < 0) {
+    throw new ParallelConsumerError(
+      `options.shutdownTimeoutMs must be zero or a positive number of milliseconds, but got ${String(merged.shutdownTimeoutMs)}. ` +
+        'It is how long stop() waits for running handlers. Leave it out to use the default of 30,000.',
     );
   }
   try {
@@ -148,6 +166,10 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
       commitIntervalMs: this.#options.commitIntervalMs,
       maxBufferedMessages: this.#options.maxBufferedMessages,
       retry: this.#options.retry,
+      shutdownTimeoutMs: this.#options.shutdownTimeoutMs,
+      onShutdownTimeout: (unfinished) => {
+        this.#report(new ShutdownTimeoutError(unfinished, this.#options.shutdownTimeoutMs));
+      },
       handler: (consumed: ConsumedMessage) => handler(consumed.original as MessagePayload),
       onHandlerError: (error, consumed, info) => {
         this.#report(
@@ -169,13 +191,17 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
     await this.#engine.start();
   }
 
-  /** Stop fetching, let in-flight messages finish, commit, and stop the KafkaJS consumer. */
+  /**
+   * Stop gracefully: no new messages start, running handlers get up to shutdownTimeoutMs to finish,
+   * finished work is committed, and the KafkaJS consumer stops. Calling it twice is safe.
+   * Messages that did not finish run again after the next start.
+   */
   async stop(): Promise<void> {
     await this.#engine?.stop();
   }
 
   /** Emit an error; without an 'error' listener, warn instead of crashing the process. */
-  #report(error: HandlerError | CommitError): void {
+  #report(error: HandlerError | CommitError | ShutdownTimeoutError): void {
     if (this.listenerCount('error') > 0) {
       this.emit('error', error);
     } else {
