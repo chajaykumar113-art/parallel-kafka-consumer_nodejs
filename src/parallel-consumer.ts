@@ -22,6 +22,11 @@ export interface ParallelConsumerOptions {
   readonly concurrency?: number;
   /** How often finished progress is committed to Kafka, in milliseconds. Default: 5000. */
   readonly commitIntervalMs?: number;
+  /**
+   * The most messages held in memory (queued or running). When full, fetching pauses until half
+   * of them are done, so memory stays bounded however large the backlog is. Default: 10,000.
+   */
+  readonly maxBufferedMessages?: number;
 }
 
 /** Events emitted by {@link ParallelConsumer}. */
@@ -29,7 +34,7 @@ export interface ParallelConsumerEvents {
   error: [error: HandlerError | CommitError];
 }
 
-const DEFAULTS = { concurrency: 10, commitIntervalMs: 5000 } as const;
+const DEFAULTS = { concurrency: 10, commitIntervalMs: 5000, maxBufferedMessages: 10_000 } as const;
 
 function validate(options: ParallelConsumerOptions): Required<ParallelConsumerOptions> {
   const merged = { ...DEFAULTS, ...options };
@@ -45,6 +50,16 @@ function validate(options: ParallelConsumerOptions): Required<ParallelConsumerOp
     throw new ParallelConsumerError(
       `options.commitIntervalMs must be a positive number of milliseconds, but got ${String(merged.commitIntervalMs)}. ` +
         'Leave it out to use the default of 5000.',
+    );
+  }
+  if (
+    !Number.isInteger(merged.maxBufferedMessages) ||
+    merged.maxBufferedMessages < merged.concurrency
+  ) {
+    throw new ParallelConsumerError(
+      `options.maxBufferedMessages must be a whole number of at least concurrency (${String(merged.concurrency)}), ` +
+        `but got ${String(merged.maxBufferedMessages)}. A smaller buffer would pause fetching before all ` +
+        'concurrency slots can be used. Leave it out to use the default of 10,000.',
     );
   }
   return merged;
@@ -99,6 +114,7 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
       adapter: new KafkaJsAdapter(this.#consumer),
       concurrency: this.#options.concurrency,
       commitIntervalMs: this.#options.commitIntervalMs,
+      maxBufferedMessages: this.#options.maxBufferedMessages,
       handler: (consumed: ConsumedMessage) => handler(consumed.original as MessagePayload),
       onHandlerError: (error, consumed) => {
         this.#report(

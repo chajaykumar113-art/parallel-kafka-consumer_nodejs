@@ -139,6 +139,20 @@ describe('ParallelConsumer', () => {
     );
   });
 
+  it('explains a buffer smaller than the concurrency', () => {
+    expect(
+      () =>
+        new ParallelConsumer(fakeConsumer().consumer, { concurrency: 50, maxBufferedMessages: 20 }),
+    ).toThrow(/options\.maxBufferedMessages must be a whole number of at least concurrency \(50\)/);
+  });
+
+  it('accepts a buffer equal to the concurrency', () => {
+    expect(
+      () =>
+        new ParallelConsumer(fakeConsumer().consumer, { concurrency: 5, maxBufferedMessages: 5 }),
+    ).not.toThrow();
+  });
+
   it('explains a missing or wrong consumer', () => {
     expect(() => new ParallelConsumer(undefined as unknown as KafkaJsConsumer)).toThrow(
       /must be a KafkaJS consumer/,
