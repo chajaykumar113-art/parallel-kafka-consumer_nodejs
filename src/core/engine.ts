@@ -1,4 +1,6 @@
+import { setTimeout as wait } from 'node:timers/promises';
 import { ParallelConsumerError } from '../errors.js';
+import { Backpressure } from './backpressure.js';
 import type {
   ClientAdapter,
   ConsumedMessage,
@@ -7,9 +9,27 @@ import type {
 } from './client-adapter.js';
 import { OffsetTracker } from './offset-tracker.js';
 import { toQueueKey } from './queue-key.js';
+import { RetryPolicy, type RetryOptions } from './retry.js';
 import { Scheduler, type SettledResult } from './scheduler.js';
 
 const DEFAULT_COMMIT_INTERVAL_MS = 5000;
+const DEFAULT_MAX_BUFFERED_MESSAGES = 10_000;
+const DEFAULT_RETRY: RetryOptions = { initialDelayMs: 1000, maxDelayMs: 30_000 };
+
+/** Details of one failed attempt, reported with the error. */
+export interface AttemptInfo {
+  /** Which attempt failed: 1 for the first try. */
+  readonly attempt: number;
+  /** Whether the message will be tried again. False only while stopping. */
+  readonly willRetry: boolean;
+}
+
+/** Waits `ms`, or rejects early when `signal` aborts. Replaceable in tests. */
+export type Sleep = (ms: number, signal: AbortSignal) => Promise<void>;
+
+const realSleep: Sleep = async (ms, signal) => {
+  await wait(ms, undefined, { signal });
+};
 
 export interface EngineOptions {
   readonly adapter: ClientAdapter;
@@ -19,10 +39,16 @@ export interface EngineOptions {
   readonly handler: (message: ConsumedMessage) => Promise<void> | void;
   /** How often finished progress is committed. Default 5000 ms. */
   readonly commitIntervalMs?: number;
-  /** A handler failed. The message is not marked done, so the commit point holds. */
-  readonly onHandlerError: (error: unknown, message: ConsumedMessage) => void;
+  /** Pause fetching once this many messages are queued or running. Default 10,000. */
+  readonly maxBufferedMessages?: number;
+  /** Backoff between retries of a failed message. Default 1 s doubling up to 30 s. */
+  readonly retry?: Partial<RetryOptions>;
+  /** A handler attempt failed. Until it succeeds, the commit point holds at this message. */
+  readonly onHandlerError: (error: unknown, message: ConsumedMessage, info: AttemptInfo) => void;
   /** A commit failed. The same offsets are tried again on the next commit. */
   readonly onCommitError: (error: unknown) => void;
+  /** For tests: how to wait between retries. */
+  readonly sleep?: Sleep;
 }
 
 /** The state the engine keeps for one owned partition. */
@@ -46,8 +72,11 @@ const partitionId = (tp: TopicPartition): string => `${tp.topic}\u0000${String(t
  * - Each partition has its own tracker; only its safe offset is ever committed.
  * - Re-delivered offsets (KafkaJS restarts fetching from the last commit after a rebalance)
  *   are skipped, and queued work of partitions this consumer lost is dropped (ADR 0006).
+ * - Fetching pauses while too many messages are buffered, and resumes once they drain.
+ * - A failed message is retried with backoff until it succeeds. Its key waits meanwhile, so the
+ *   key's order holds; other keys keep running. Stopping cancels the waits.
  *
- * Retries, the DLQ, backpressure and the order guard are separate modules, added later.
+ * The DLQ and the order guard are separate modules, added later.
  */
 export class Engine {
   readonly #adapter: ClientAdapter;
@@ -56,7 +85,12 @@ export class Engine {
   readonly #onCommitError: EngineOptions['onCommitError'];
   readonly #commitIntervalMs: number;
   readonly #scheduler: Scheduler<Work>;
+  readonly #backpressure: Backpressure;
+  readonly #retry: RetryPolicy;
+  readonly #sleep: Sleep;
   readonly #partitions = new Map<string, PartitionState>();
+  /** Aborted by stop(): cancels waiting retries. */
+  readonly #stopping = new AbortController();
   #timer: ReturnType<typeof setInterval> | undefined;
   #started = false;
   /** Commits run one after another; this is the latest one. */
@@ -75,6 +109,11 @@ export class Engine {
     this.#onHandlerError = options.onHandlerError;
     this.#onCommitError = options.onCommitError;
     this.#commitIntervalMs = commitIntervalMs;
+    this.#backpressure = new Backpressure(
+      options.maxBufferedMessages ?? DEFAULT_MAX_BUFFERED_MESSAGES,
+    );
+    this.#retry = new RetryPolicy({ ...DEFAULT_RETRY, ...options.retry });
+    this.#sleep = options.sleep ?? realSleep;
     this.#scheduler = new Scheduler<Work>({
       concurrency: options.concurrency,
       process: (work) => this.#process(work),
@@ -105,8 +144,9 @@ export class Engine {
   }
 
   /**
-   * Stop: pause fetching, let running and queued work finish, commit, then leave the group.
-   * (Basic version; graceful shutdown with time limits comes with the shutdown module.)
+   * Stop: pause fetching, cancel waiting retries, let running and queued work finish, commit,
+   * then leave the group. A message whose retry was cancelled is not committed, so it runs again
+   * after a restart. (Time limits for slow handlers come with the shutdown module.)
    */
   async stop(): Promise<void> {
     if (!this.#started) {
@@ -117,6 +157,7 @@ export class Engine {
     this.#timer = undefined;
 
     this.#adapter.pause([...this.#partitions.values()]);
+    this.#stopping.abort();
     await this.#scheduler.whenIdle();
     await this.commit();
     await this.#adapter.stop();
@@ -158,7 +199,7 @@ export class Engine {
   #onAssignment(partitions: readonly TopicPartition[]): void {
     const owned = new Set(partitions.map(partitionId));
 
-    // Lost partitions: forget them; their queued work is skipped in #process.
+    // Lost partitions: forget them; their queued work and retries stop in #process.
     for (const id of this.#partitions.keys()) {
       if (!owned.has(id)) {
         this.#partitions.delete(id);
@@ -174,6 +215,9 @@ export class Engine {
           tracker: new OffsetTracker(),
           lastCommitted: undefined,
         });
+        if (this.#backpressure.paused) {
+          this.#adapter.pause([tp]); // the buffer is still full: do not fetch it yet
+        }
       }
     }
   }
@@ -193,21 +237,58 @@ export class Engine {
       state.tracker.track(message.offset);
       this.#scheduler.push(toQueueKey(message.key, message), { message, tracker: state.tracker });
     }
+    this.#applyBackpressure();
   }
 
+  /** Whether this consumer still owns the partition the work came from. */
+  #owns(work: Work): boolean {
+    return this.#partitions.get(partitionId(work.message))?.tracker === work.tracker;
+  }
+
+  /**
+   * Run the handler until it succeeds. The key stays busy meanwhile, so its later messages wait.
+   * Rejects only when stopping cancels the retries; the message is then not marked done.
+   */
   async #process(work: Work): Promise<void> {
-    if (this.#partitions.get(partitionId(work.message))?.tracker !== work.tracker) {
-      return; // the partition was lost while this waited: another consumer owns it now
+    for (let attempt = 1; ; attempt++) {
+      if (!this.#owns(work)) {
+        return; // the partition was lost: another consumer owns it now
+      }
+      try {
+        await this.#handler(work.message);
+        return;
+      } catch (error) {
+        const willRetry = !this.#stopping.signal.aborted;
+        this.#onHandlerError(error, work.message, { attempt, willRetry });
+        if (!willRetry) {
+          throw error;
+        }
+        try {
+          await this.#sleep(this.#retry.delayFor(attempt), this.#stopping.signal);
+        } catch {
+          throw error; // stopping cancelled the wait
+        }
+      }
     }
-    await this.#handler(work.message);
   }
 
   #settled(result: SettledResult<Work>): void {
-    const { message, tracker } = result.item;
     if (result.ok) {
+      const { message, tracker } = result.item;
       tracker.markDone(message.offset);
-    } else {
-      this.#onHandlerError(result.error, message);
+    }
+    // Not ok: stopping cancelled its retries. It stays unfinished, so the commit point holds
+    // and it runs again after a restart. The failure was already reported in #process.
+    this.#applyBackpressure();
+  }
+
+  /** Pause or resume fetching for every owned partition, based on how full the buffer is. */
+  #applyBackpressure(): void {
+    const action = this.#backpressure.update(this.#scheduler.inFlight + this.#scheduler.waiting);
+    if (action === 'pause') {
+      this.#adapter.pause([...this.#partitions.values()]);
+    } else if (action === 'resume' && this.#started) {
+      this.#adapter.resume([...this.#partitions.values()]);
     }
   }
 }

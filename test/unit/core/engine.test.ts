@@ -6,7 +6,7 @@ import type {
   OffsetToCommit,
   TopicPartition,
 } from '../../../src/core/client-adapter.js';
-import { Engine, type EngineOptions } from '../../../src/core/engine.js';
+import { Engine, type AttemptInfo, type EngineOptions } from '../../../src/core/engine.js';
 import { ParallelConsumerError } from '../../../src/errors.js';
 
 const TOPIC = 'order-events';
@@ -37,8 +37,10 @@ class FakeAdapter implements ClientAdapter {
     this.paused.push(...partitions);
   }
 
-  resume(): void {
-    // not used yet
+  readonly resumed: TopicPartition[] = [];
+
+  resume(partitions: readonly TopicPartition[]): void {
+    this.resumed.push(...partitions);
   }
 
   stop(): Promise<void> {
@@ -76,6 +78,7 @@ async function setup(options: Partial<EngineOptions> = {}) {
   const started: string[] = [];
   const pending = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
   const handlerErrors: unknown[] = [];
+  const attempts: AttemptInfo[] = [];
   const commitErrors: unknown[] = [];
 
   const engine = new Engine({
@@ -87,12 +90,14 @@ async function setup(options: Partial<EngineOptions> = {}) {
         started.push(id);
         pending.set(id, { resolve, reject });
       }),
-    onHandlerError: (error) => {
+    onHandlerError: (error, _message, info) => {
       handlerErrors.push(error);
+      attempts.push(info);
     },
     onCommitError: (error) => {
       commitErrors.push(error);
     },
+    sleep: () => Promise.resolve(), // retry at once unless a test says otherwise
     ...options,
   });
   await engine.start();
@@ -113,7 +118,17 @@ async function setup(options: Partial<EngineOptions> = {}) {
       .filter((c) => c.partition === partition)
       .map((c) => c.offset);
 
-  return { engine, adapter, started, finish, fail, handlerErrors, commitErrors, commitsFor };
+  return {
+    engine,
+    adapter,
+    started,
+    finish,
+    fail,
+    handlerErrors,
+    attempts,
+    commitErrors,
+    commitsFor,
+  };
 }
 
 describe('Engine', () => {
@@ -298,6 +313,195 @@ describe('Engine', () => {
 
     expect(commitsFor(2)).toEqual([1n]);
     expect(adapter.stopped).toBe(true);
+  });
+
+  describe('backpressure', () => {
+    const partitionsOf = (list: TopicPartition[]) => list.map((tp) => tp.partition);
+
+    it('pauses every owned partition once the buffer is full', async () => {
+      const { adapter } = await setup({ maxBufferedMessages: 4 });
+      adapter.assign(1, 2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'c']);
+      expect(adapter.paused).toEqual([]); // 3 buffered, limit 4
+
+      adapter.deliver(1, [0, 'd']); // 4 buffered: full
+      expect(partitionsOf(adapter.paused)).toEqual([1, 2]);
+    });
+
+    it('resumes only after the buffer drains to half', async () => {
+      const { adapter, finish } = await setup({ maxBufferedMessages: 4 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'c'], [3, 'd']);
+
+      await finish('2:0'); // 3 left: not yet
+      expect(adapter.resumed).toEqual([]);
+
+      await finish('2:1'); // 2 left = half: resume
+      expect(partitionsOf(adapter.resumed)).toEqual([2]);
+    });
+
+    it('counts messages waiting behind a busy key, not only running ones', async () => {
+      const { adapter } = await setup({ maxBufferedMessages: 3, concurrency: 1 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'a'], [2, 'a']); // 1 running + 2 waiting
+
+      expect(partitionsOf(adapter.paused)).toEqual([2]);
+    });
+
+    it('keeps a newly assigned partition paused while the buffer is full', async () => {
+      const { adapter } = await setup({ maxBufferedMessages: 2 });
+      adapter.assign(1);
+      adapter.deliver(1, [0, 'a'], [1, 'b']); // full: partition 1 paused
+
+      adapter.assign(1, 2); // rebalance adds partition 2
+      expect(partitionsOf(adapter.paused)).toEqual([1, 2]);
+    });
+
+    it('does not resume after stop() started', async () => {
+      const { adapter, engine, finish } = await setup({ maxBufferedMessages: 2 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b']);
+
+      const stopping = engine.stop();
+      await finish('2:0', '2:1');
+      await stopping;
+
+      expect(adapter.resumed).toEqual([]);
+    });
+
+    it('rejects an invalid buffer limit', () => {
+      expect(
+        () =>
+          new Engine({
+            adapter: new FakeAdapter(),
+            concurrency: 1,
+            handler: () => undefined,
+            maxBufferedMessages: 0,
+            onHandlerError: () => undefined,
+            onCommitError: () => undefined,
+          }),
+      ).toThrow(ParallelConsumerError);
+    });
+  });
+
+  describe('retries', () => {
+    const boom = new Error('database down');
+    const count = (list: string[], id: string) => list.filter((x) => x === id).length;
+
+    it('retries a failed message until it succeeds, and only then commits past it', async () => {
+      const { adapter, started, finish, fail, engine, commitsFor, attempts } = await setup();
+      adapter.assign(2);
+      adapter.deliver(2, [0, '123'], [1, '123']);
+
+      await fail('2:0', boom);
+      await fail('2:0', boom);
+      expect(count(started, '2:0')).toBe(3); // first try + 2 retries
+      expect(attempts).toEqual([
+        { attempt: 1, willRetry: true },
+        { attempt: 2, willRetry: true },
+      ]);
+      await engine.commit();
+      expect(commitsFor(2)).toEqual([0n]); // never past the failing message
+
+      await finish('2:0');
+      await finish('2:1');
+      await engine.commit();
+      expect(commitsFor(2).at(-1)).toBe(2n);
+    });
+
+    it('keeps the key blocked while it retries, so its order holds', async () => {
+      const { adapter, started, fail, finish } = await setup();
+      adapter.assign(2);
+      adapter.deliver(2, [0, '123'], [1, '123']);
+
+      await fail('2:0', boom);
+      expect(started).not.toContain('2:1'); // PAID waits for CREATED
+
+      await finish('2:0');
+      expect(started).toContain('2:1');
+    });
+
+    it('keeps other keys running while one key retries', async () => {
+      const { adapter, started, fail, finish } = await setup({ concurrency: 2 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'c']);
+
+      await fail('2:0', boom); // a keeps retrying, holding one slot
+      await finish('2:1'); // b is done: its slot goes to c
+      expect(started).toContain('2:2');
+    });
+
+    it('waits longer after each failure, with jitter', async () => {
+      const waits: number[] = [];
+      const { adapter, fail } = await setup({
+        retry: { initialDelayMs: 100, maxDelayMs: 1000 },
+        sleep: (ms) => {
+          waits.push(ms);
+          return Promise.resolve();
+        },
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      for (let i = 0; i < 5; i++) {
+        await fail('2:0', boom);
+      }
+
+      const bases = [100, 200, 400, 800, 1000];
+      waits.forEach((ms, i) => {
+        const base = bases[i] ?? 0;
+        expect(ms).toBeGreaterThanOrEqual(base / 2);
+        expect(ms).toBeLessThanOrEqual(base);
+      });
+      expect(waits).toHaveLength(5);
+    });
+
+    it('stop() cancels a waiting retry and keeps the message uncommitted', async () => {
+      const waitUntilAborted = (_ms: number, signal: AbortSignal) =>
+        new Promise<void>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            reject(new Error('aborted'));
+          });
+        });
+      const { adapter, started, finish, fail, engine, commitsFor } = await setup({
+        sleep: waitUntilAborted,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b']);
+      await finish('2:1');
+      await fail('2:0', boom); // now waiting before its retry
+
+      await engine.stop(); // must not hang
+
+      expect(count(started, '2:0')).toBe(1); // the retry never ran
+      expect(commitsFor(2).at(-1)).toBe(0n); // offset 0 runs again after a restart
+      expect(adapter.stopped).toBe(true);
+    });
+
+    it('does not retry a failure that happens while stopping', async () => {
+      const { adapter, started, fail, engine, attempts } = await setup();
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      const stopping = engine.stop();
+      await fail('2:0', boom);
+      await stopping;
+
+      expect(count(started, '2:0')).toBe(1);
+      expect(attempts.at(-1)).toEqual({ attempt: 1, willRetry: false });
+    });
+
+    it('stops retrying once the partition is taken away', async () => {
+      const { adapter, started, fail } = await setup();
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+      await fail('2:0', boom); // retried at once: running again
+
+      adapter.assign(); // partition 2 lost
+      await fail('2:0', boom);
+
+      expect(count(started, '2:0')).toBe(2); // no third try: the new owner handles it
+    });
   });
 
   it('keeps a message object unchanged for the handler', async () => {
