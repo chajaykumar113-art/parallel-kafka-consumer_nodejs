@@ -187,8 +187,16 @@ describe('ParallelConsumer', () => {
     const error = errors[0] as HandlerError;
     expect(error).toBeInstanceOf(HandlerError);
     expect(error).toBeInstanceOf(ParallelConsumerError);
-    expect(error).toMatchObject({ topic: TOPIC, partition: 0, offset: '7', cause: boom });
+    expect(error).toMatchObject({
+      topic: TOPIC,
+      partition: 0,
+      offset: '7',
+      cause: boom,
+      attempt: 1,
+      willRetry: true,
+    });
     expect(error.message).not.toContain('secret-customer-123');
+    await parallel.stop(); // cancels the pending retry
   });
 
   it('reports a failed commit as a CommitError', async () => {
@@ -220,5 +228,43 @@ describe('ParallelConsumer', () => {
     await flush();
 
     expect(warn).toHaveBeenCalledWith(expect.any(HandlerError));
+    await parallel.stop();
+  });
+
+  it('retries a failing message until it succeeds', async () => {
+    const fake = fakeConsumer();
+    const errors: HandlerError[] = [];
+    let calls = 0;
+    const parallel = new ParallelConsumer(fake.consumer, {
+      retry: { initialDelayMs: 1, maxDelayMs: 2 },
+    });
+    parallel.on('error', (error) => errors.push(error as HandlerError));
+    await parallel.run(() => {
+      calls++;
+      if (calls < 3) {
+        throw new Error('flaky');
+      }
+    });
+
+    fake.assign(0);
+    await fake.deliver(0, [fake.message('0', 'a')]);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await parallel.stop();
+
+    expect(calls).toBe(3);
+    expect(errors.map((e) => e.attempt)).toEqual([1, 2]);
+    expect(fake.commits).toEqual([[{ topic: TOPIC, partition: 0, offset: '1' }]]);
+  });
+
+  it('explains invalid retry settings', () => {
+    expect(
+      () => new ParallelConsumer(fakeConsumer().consumer, { retry: { initialDelayMs: 0 } }),
+    ).toThrow(/options\.retry\.initialDelayMs must be a positive number/);
+    expect(
+      () =>
+        new ParallelConsumer(fakeConsumer().consumer, {
+          retry: { initialDelayMs: 5000, maxDelayMs: 100 },
+        }),
+    ).toThrow(/options\.retry\.maxDelayMs must be at least retry\.initialDelayMs/);
   });
 });

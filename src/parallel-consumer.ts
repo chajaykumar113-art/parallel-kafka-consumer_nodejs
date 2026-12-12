@@ -6,6 +6,7 @@ import {
 } from './adapters/kafkajs/kafkajs-adapter.js';
 import type { ConsumedMessage } from './core/client-adapter.js';
 import { Engine } from './core/engine.js';
+import { RetryPolicy } from './core/retry.js';
 import { CommitError, HandlerError, ParallelConsumerError } from './errors.js';
 
 /** What your handler receives: the same payload as KafkaJS `eachMessage`. */
@@ -27,6 +28,14 @@ export interface ParallelConsumerOptions {
    * of them are done, so memory stays bounded however large the backlog is. Default: 10,000.
    */
   readonly maxBufferedMessages?: number;
+  /**
+   * Waits between retries of a failed message. A failed message is retried until it succeeds;
+   * its key waits meanwhile, other keys keep running. Defaults: 1000 ms, doubling up to 30,000 ms.
+   */
+  readonly retry?: {
+    readonly initialDelayMs?: number;
+    readonly maxDelayMs?: number;
+  };
 }
 
 /** Events emitted by {@link ParallelConsumer}. */
@@ -34,10 +43,26 @@ export interface ParallelConsumerEvents {
   error: [error: HandlerError | CommitError];
 }
 
-const DEFAULTS = { concurrency: 10, commitIntervalMs: 5000, maxBufferedMessages: 10_000 } as const;
+const DEFAULTS = {
+  concurrency: 10,
+  commitIntervalMs: 5000,
+  maxBufferedMessages: 10_000,
+  retry: { initialDelayMs: 1000, maxDelayMs: 30_000 },
+} as const;
 
-function validate(options: ParallelConsumerOptions): Required<ParallelConsumerOptions> {
-  const merged = { ...DEFAULTS, ...options };
+interface ResolvedOptions {
+  readonly concurrency: number;
+  readonly commitIntervalMs: number;
+  readonly maxBufferedMessages: number;
+  readonly retry: { readonly initialDelayMs: number; readonly maxDelayMs: number };
+}
+
+function validate(options: ParallelConsumerOptions): ResolvedOptions {
+  const merged: ResolvedOptions = {
+    ...DEFAULTS,
+    ...options,
+    retry: { ...DEFAULTS.retry, ...options.retry },
+  };
 
   if (!Number.isInteger(merged.concurrency) || merged.concurrency < 1) {
     throw new ParallelConsumerError(
@@ -62,6 +87,13 @@ function validate(options: ParallelConsumerOptions): Required<ParallelConsumerOp
         'concurrency slots can be used. Leave it out to use the default of 10,000.',
     );
   }
+  try {
+    new RetryPolicy(merged.retry); // validates the retry settings
+  } catch (error) {
+    throw new ParallelConsumerError(
+      `options.${(error as Error).message} Leave retry out to use the defaults (1000 ms up to 30,000 ms).`,
+    );
+  }
   return merged;
 }
 
@@ -82,7 +114,7 @@ function validate(options: ParallelConsumerOptions): Required<ParallelConsumerOp
  */
 export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
   readonly #consumer: KafkaJsConsumer;
-  readonly #options: Required<ParallelConsumerOptions>;
+  readonly #options: ResolvedOptions;
   #engine: Engine | undefined;
 
   constructor(consumer: KafkaJsConsumer, options: ParallelConsumerOptions = {}) {
@@ -115,8 +147,9 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
       concurrency: this.#options.concurrency,
       commitIntervalMs: this.#options.commitIntervalMs,
       maxBufferedMessages: this.#options.maxBufferedMessages,
+      retry: this.#options.retry,
       handler: (consumed: ConsumedMessage) => handler(consumed.original as MessagePayload),
-      onHandlerError: (error, consumed) => {
+      onHandlerError: (error, consumed, info) => {
         this.#report(
           new HandlerError(
             {
@@ -125,6 +158,7 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
               offset: consumed.offset.toString(),
             },
             error,
+            info,
           ),
         );
       },

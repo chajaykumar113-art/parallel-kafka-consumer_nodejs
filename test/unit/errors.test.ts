@@ -13,6 +13,27 @@ describe('HandlerError', () => {
   });
 });
 
+describe('HandlerError attempts', () => {
+  const where = { topic: 'order-events', partition: 2, offset: '41' };
+
+  it('says when the message will be retried', () => {
+    const err = new HandlerError(where, null, { attempt: 3, willRetry: true });
+
+    expect(err).toMatchObject({ attempt: 3, willRetry: true });
+    expect(err.message).toContain('(attempt 3). It will be retried.');
+  });
+
+  it('says when it is not retried because the consumer is stopping', () => {
+    const err = new HandlerError(where, null, { attempt: 1, willRetry: false });
+
+    expect(err.message).toContain('runs again after a restart');
+  });
+
+  it('defaults to a first attempt that is not retried', () => {
+    expect(new HandlerError(where, null)).toMatchObject({ attempt: 1, willRetry: false });
+  });
+});
+
 describe('CommitError', () => {
   it('keeps the original error and says it will be retried', () => {
     const cause = new Error('coordinator not available');

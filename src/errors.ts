@@ -24,25 +24,46 @@ export interface MessagePosition {
   readonly offset: string;
 }
 
+/** Which attempt failed, and whether the library will try again. */
+export interface AttemptDetails {
+  /** 1 for the first try, 2 for the first retry, and so on. */
+  readonly attempt: number;
+  /** Whether the message will be tried again. False only while stopping. */
+  readonly willRetry: boolean;
+}
+
 /**
  * Your handler threw or rejected for one message. The original error is in `cause`.
- * The commit point does not move past this message, so it is never skipped.
+ *
+ * The message is retried with backoff until it succeeds, and the commit point does not move past
+ * it meanwhile, so it is never skipped. Other messages of the same key wait for it.
  */
 export class HandlerError extends ParallelConsumerError {
   readonly topic: string;
   readonly partition: number;
   readonly offset: string;
+  readonly attempt: number;
+  readonly willRetry: boolean;
 
-  constructor(position: MessagePosition, cause: unknown) {
+  constructor(
+    position: MessagePosition,
+    cause: unknown,
+    details: AttemptDetails = { attempt: 1, willRetry: false },
+  ) {
+    const next = details.willRetry
+      ? 'It will be retried.'
+      : 'It is not retried now (stopping) and runs again after a restart.';
     super(
-      `The handler failed for ${position.topic}[${String(position.partition)}] at offset ${position.offset}. ` +
-        'The offset is not committed past this message. See `cause` for the original error.',
+      `The handler failed for ${position.topic}[${String(position.partition)}] at offset ${position.offset} ` +
+        `(attempt ${String(details.attempt)}). ${next} See \`cause\` for the original error.`,
       { cause },
     );
     this.name = 'HandlerError';
     this.topic = position.topic;
     this.partition = position.partition;
     this.offset = position.offset;
+    this.attempt = details.attempt;
+    this.willRetry = details.willRetry;
   }
 }
 
