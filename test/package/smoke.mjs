@@ -20,7 +20,13 @@ try {
   // 2. A fresh "user" project with the tarball installed.
   cpSync(join(import.meta.dirname, 'fixture'), work, { recursive: true });
   writeFileSync(join(work, 'package.json'), JSON.stringify({ name: 'smoke-user', private: true }));
-  run(`npm install "./${filename}" --no-audit --no-fund`);
+  // A realistic user project: users bring their own KafkaJS (an optional peer dependency), and
+  // TypeScript users have @types/node (KafkaJS's own types need it too).
+  const devVersion = (name) => JSON.parse(run(`npm pkg get devDependencies.${name}`, root));
+  run(
+    `npm install "./${filename}" "kafkajs@${devVersion('kafkajs')}" ` +
+      `"@types/node@${devVersion('@types/node')}" --no-audit --no-fund`,
+  );
 
   // 3. Use it like real users.
   run('node use.cjs');
