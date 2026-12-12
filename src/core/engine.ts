@@ -15,6 +15,7 @@ import { Scheduler, type SettledResult } from './scheduler.js';
 const DEFAULT_COMMIT_INTERVAL_MS = 5000;
 const DEFAULT_MAX_BUFFERED_MESSAGES = 10_000;
 const DEFAULT_RETRY: RetryOptions = { initialDelayMs: 1000, maxDelayMs: 30_000 };
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 /** Details of one failed attempt, reported with the error. */
 export interface AttemptInfo {
@@ -47,6 +48,10 @@ export interface EngineOptions {
   readonly onHandlerError: (error: unknown, message: ConsumedMessage, info: AttemptInfo) => void;
   /** A commit failed. The same offsets are tried again on the next commit. */
   readonly onCommitError: (error: unknown) => void;
+  /** The longest stop() waits for running handlers. Default 30,000 ms. */
+  readonly shutdownTimeoutMs?: number;
+  /** stop() gave up waiting: this many handlers were still running. */
+  readonly onShutdownTimeout?: (unfinished: number) => void;
   /** For tests: how to wait between retries. */
   readonly sleep?: Sleep;
 }
@@ -75,6 +80,7 @@ const partitionId = (tp: TopicPartition): string => `${tp.topic}\u0000${String(t
  * - Fetching pauses while too many messages are buffered, and resumes once they drain.
  * - A failed message is retried with backoff until it succeeds. Its key waits meanwhile, so the
  *   key's order holds; other keys keep running. Stopping cancels the waits.
+ * - stop() starts no new messages, waits for running ones up to a time limit, then commits.
  *
  * The DLQ and the order guard are separate modules, added later.
  */
@@ -84,6 +90,8 @@ export class Engine {
   readonly #onHandlerError: EngineOptions['onHandlerError'];
   readonly #onCommitError: EngineOptions['onCommitError'];
   readonly #commitIntervalMs: number;
+  readonly #shutdownTimeoutMs: number;
+  readonly #onShutdownTimeout: (unfinished: number) => void;
   readonly #scheduler: Scheduler<Work>;
   readonly #backpressure: Backpressure;
   readonly #retry: RetryPolicy;
@@ -93,6 +101,7 @@ export class Engine {
   readonly #stopping = new AbortController();
   #timer: ReturnType<typeof setInterval> | undefined;
   #started = false;
+  #stopped: Promise<void> | undefined;
   /** Commits run one after another; this is the latest one. */
   #commitChain: Promise<void> = Promise.resolve();
 
@@ -103,6 +112,15 @@ export class Engine {
         `commitIntervalMs must be a positive number of milliseconds, but got ${String(commitIntervalMs)}.`,
       );
     }
+
+    const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    if (!Number.isFinite(shutdownTimeoutMs) || shutdownTimeoutMs < 0) {
+      throw new ParallelConsumerError(
+        `shutdownTimeoutMs must be zero or a positive number of milliseconds, but got ${String(shutdownTimeoutMs)}.`,
+      );
+    }
+    this.#shutdownTimeoutMs = shutdownTimeoutMs;
+    this.#onShutdownTimeout = options.onShutdownTimeout ?? (() => undefined);
 
     this.#adapter = options.adapter;
     this.#handler = options.handler;
@@ -144,11 +162,21 @@ export class Engine {
   }
 
   /**
-   * Stop: pause fetching, cancel waiting retries, let running and queued work finish, commit,
-   * then leave the group. A message whose retry was cancelled is not committed, so it runs again
-   * after a restart. (Time limits for slow handlers come with the shutdown module.)
+   * Stop gracefully. Calling it again returns the same shutdown.
+   *
+   * 1. Pause fetching and cancel waiting retries.
+   * 2. Start no queued message: they stay unfinished and run again after a restart.
+   * 3. Wait for running handlers, at most shutdownTimeoutMs.
+   * 4. Commit the safe point, then leave the group.
+   *
+   * Handlers still running after the time limit are not committed; they run again after a restart.
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.#stopped ??= this.#shutdown();
+    return this.#stopped;
+  }
+
+  async #shutdown(): Promise<void> {
     if (!this.#started) {
       return;
     }
@@ -158,9 +186,27 @@ export class Engine {
 
     this.#adapter.pause([...this.#partitions.values()]);
     this.#stopping.abort();
-    await this.#scheduler.whenIdle();
+
+    const finished = await this.#waitForRunning();
+    if (!finished) {
+      this.#onShutdownTimeout(this.#scheduler.inFlight);
+    }
     await this.commit();
     await this.#adapter.stop();
+  }
+
+  /** Wait until no handler runs, or the shutdown time limit passes. True if all finished. */
+  async #waitForRunning(): Promise<boolean> {
+    const timeLimit = new AbortController();
+    const idle = this.#scheduler.whenIdle().then(() => true);
+    // ref: false so a pending time limit never keeps the process alive on its own.
+    const timeout = wait(this.#shutdownTimeoutMs, false, { signal: timeLimit.signal, ref: false });
+    try {
+      return await Promise.race([idle, timeout]);
+    } finally {
+      timeLimit.abort();
+      timeout.catch(() => undefined); // the aborted timer rejects; nothing to report
+    }
   }
 
   /** Commit every partition whose safe offset moved since its last commit. */
@@ -240,6 +286,11 @@ export class Engine {
     this.#applyBackpressure();
   }
 
+  /** Whether stop() has begun. */
+  #isStopping(): boolean {
+    return this.#stopping.signal.aborted;
+  }
+
   /** Whether this consumer still owns the partition the work came from. */
   #owns(work: Work): boolean {
     return this.#partitions.get(partitionId(work.message))?.tracker === work.tracker;
@@ -250,6 +301,9 @@ export class Engine {
    * Rejects only when stopping cancels the retries; the message is then not marked done.
    */
   async #process(work: Work): Promise<void> {
+    if (this.#isStopping()) {
+      throw new Error('not started: stopping'); // stays unfinished; runs again after a restart
+    }
     for (let attempt = 1; ; attempt++) {
       if (!this.#owns(work)) {
         return; // the partition was lost: another consumer owns it now
@@ -258,7 +312,7 @@ export class Engine {
         await this.#handler(work.message);
         return;
       } catch (error) {
-        const willRetry = !this.#stopping.signal.aborted;
+        const willRetry = !this.#isStopping(); // can change while the handler ran
         this.#onHandlerError(error, work.message, { attempt, willRetry });
         if (!willRetry) {
           throw error;
@@ -277,8 +331,8 @@ export class Engine {
       const { message, tracker } = result.item;
       tracker.markDone(message.offset);
     }
-    // Not ok: stopping cancelled its retries. It stays unfinished, so the commit point holds
-    // and it runs again after a restart. The failure was already reported in #process.
+    // Not ok: stopping cancelled its retries or it was never started. It stays unfinished, so the
+    // commit point holds and it runs again after a restart. Failures were reported in #process.
     this.#applyBackpressure();
   }
 

@@ -504,6 +504,89 @@ describe('Engine', () => {
     });
   });
 
+  describe('graceful stop', () => {
+    it('starts no queued message once stopping, so stop() is quick', async () => {
+      const { adapter, started, finish, engine, commitsFor } = await setup({ concurrency: 1 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'c']); // 0 runs, 1 and 2 wait
+
+      const stopping = engine.stop();
+      await finish('2:0');
+      await stopping;
+
+      expect(started).toEqual(['2:0']); // 1 and 2 were never started
+      expect(commitsFor(2).at(-1)).toBe(1n); // they run again after a restart
+      expect(adapter.stopped).toBe(true);
+    });
+
+    it('gives up on a hanging handler after the time limit and reports it', async () => {
+      const timeouts: number[] = [];
+      const { adapter, finish, engine, commitsFor } = await setup({
+        shutdownTimeoutMs: 20,
+        onShutdownTimeout: (unfinished) => timeouts.push(unfinished),
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b']);
+      await finish('2:1'); // offset 0 hangs forever
+
+      await engine.stop(); // must not hang
+
+      expect(timeouts).toEqual([1]);
+      expect(commitsFor(2).at(-1)).toBe(0n); // never past the unfinished message
+      expect(adapter.stopped).toBe(true);
+    });
+
+    it('does not report a timeout when everything finishes in time', async () => {
+      const timeouts: number[] = [];
+      const { adapter, finish, engine } = await setup({
+        onShutdownTimeout: (unfinished) => timeouts.push(unfinished),
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      const stopping = engine.stop();
+      await finish('2:0');
+      await stopping;
+
+      expect(timeouts).toEqual([]);
+    });
+
+    it('returns the same shutdown when stop() is called twice', async () => {
+      const { engine } = await setup();
+
+      const first = engine.stop();
+      expect(engine.stop()).toBe(first);
+      await first;
+    });
+
+    it('accepts a time limit of zero: stop at once', async () => {
+      const timeouts: number[] = [];
+      const { adapter, engine } = await setup({
+        shutdownTimeoutMs: 0,
+        onShutdownTimeout: (unfinished) => timeouts.push(unfinished),
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      await engine.stop();
+      expect(timeouts).toEqual([1]);
+    });
+
+    it('rejects a negative time limit', () => {
+      expect(
+        () =>
+          new Engine({
+            adapter: new FakeAdapter(),
+            concurrency: 1,
+            handler: () => undefined,
+            shutdownTimeoutMs: -1,
+            onHandlerError: () => undefined,
+            onCommitError: () => undefined,
+          }),
+      ).toThrow(ParallelConsumerError);
+    });
+  });
+
   it('keeps a message object unchanged for the handler', async () => {
     const seen: ConsumedMessage[] = [];
     const adapter = new FakeAdapter();
