@@ -37,8 +37,10 @@ class FakeAdapter implements ClientAdapter {
     this.paused.push(...partitions);
   }
 
-  resume(): void {
-    // not used yet
+  readonly resumed: TopicPartition[] = [];
+
+  resume(partitions: readonly TopicPartition[]): void {
+    this.resumed.push(...partitions);
   }
 
   stop(): Promise<void> {
@@ -298,6 +300,75 @@ describe('Engine', () => {
 
     expect(commitsFor(2)).toEqual([1n]);
     expect(adapter.stopped).toBe(true);
+  });
+
+  describe('backpressure', () => {
+    const partitionsOf = (list: TopicPartition[]) => list.map((tp) => tp.partition);
+
+    it('pauses every owned partition once the buffer is full', async () => {
+      const { adapter } = await setup({ maxBufferedMessages: 4 });
+      adapter.assign(1, 2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'c']);
+      expect(adapter.paused).toEqual([]); // 3 buffered, limit 4
+
+      adapter.deliver(1, [0, 'd']); // 4 buffered: full
+      expect(partitionsOf(adapter.paused)).toEqual([1, 2]);
+    });
+
+    it('resumes only after the buffer drains to half', async () => {
+      const { adapter, finish } = await setup({ maxBufferedMessages: 4 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b'], [2, 'c'], [3, 'd']);
+
+      await finish('2:0'); // 3 left: not yet
+      expect(adapter.resumed).toEqual([]);
+
+      await finish('2:1'); // 2 left = half: resume
+      expect(partitionsOf(adapter.resumed)).toEqual([2]);
+    });
+
+    it('counts messages waiting behind a busy key, not only running ones', async () => {
+      const { adapter } = await setup({ maxBufferedMessages: 3, concurrency: 1 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'a'], [2, 'a']); // 1 running + 2 waiting
+
+      expect(partitionsOf(adapter.paused)).toEqual([2]);
+    });
+
+    it('keeps a newly assigned partition paused while the buffer is full', async () => {
+      const { adapter } = await setup({ maxBufferedMessages: 2 });
+      adapter.assign(1);
+      adapter.deliver(1, [0, 'a'], [1, 'b']); // full: partition 1 paused
+
+      adapter.assign(1, 2); // rebalance adds partition 2
+      expect(partitionsOf(adapter.paused)).toEqual([1, 2]);
+    });
+
+    it('does not resume after stop() started', async () => {
+      const { adapter, engine, finish } = await setup({ maxBufferedMessages: 2 });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b']);
+
+      const stopping = engine.stop();
+      await finish('2:0', '2:1');
+      await stopping;
+
+      expect(adapter.resumed).toEqual([]);
+    });
+
+    it('rejects an invalid buffer limit', () => {
+      expect(
+        () =>
+          new Engine({
+            adapter: new FakeAdapter(),
+            concurrency: 1,
+            handler: () => undefined,
+            maxBufferedMessages: 0,
+            onHandlerError: () => undefined,
+            onCommitError: () => undefined,
+          }),
+      ).toThrow(ParallelConsumerError);
+    });
   });
 
   it('keeps a message object unchanged for the handler', async () => {

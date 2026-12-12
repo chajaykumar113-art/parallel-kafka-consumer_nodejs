@@ -1,4 +1,5 @@
 import { ParallelConsumerError } from '../errors.js';
+import { Backpressure } from './backpressure.js';
 import type {
   ClientAdapter,
   ConsumedMessage,
@@ -10,6 +11,7 @@ import { toQueueKey } from './queue-key.js';
 import { Scheduler, type SettledResult } from './scheduler.js';
 
 const DEFAULT_COMMIT_INTERVAL_MS = 5000;
+const DEFAULT_MAX_BUFFERED_MESSAGES = 10_000;
 
 export interface EngineOptions {
   readonly adapter: ClientAdapter;
@@ -19,6 +21,8 @@ export interface EngineOptions {
   readonly handler: (message: ConsumedMessage) => Promise<void> | void;
   /** How often finished progress is committed. Default 5000 ms. */
   readonly commitIntervalMs?: number;
+  /** Pause fetching once this many messages are queued or running. Default 10,000. */
+  readonly maxBufferedMessages?: number;
   /** A handler failed. The message is not marked done, so the commit point holds. */
   readonly onHandlerError: (error: unknown, message: ConsumedMessage) => void;
   /** A commit failed. The same offsets are tried again on the next commit. */
@@ -47,7 +51,9 @@ const partitionId = (tp: TopicPartition): string => `${tp.topic}\u0000${String(t
  * - Re-delivered offsets (KafkaJS restarts fetching from the last commit after a rebalance)
  *   are skipped, and queued work of partitions this consumer lost is dropped (ADR 0006).
  *
- * Retries, the DLQ, backpressure and the order guard are separate modules, added later.
+ * - Fetching pauses while too many messages are buffered, and resumes once they drain.
+ *
+ * Retries, the DLQ and the order guard are separate modules, added later.
  */
 export class Engine {
   readonly #adapter: ClientAdapter;
@@ -56,6 +62,7 @@ export class Engine {
   readonly #onCommitError: EngineOptions['onCommitError'];
   readonly #commitIntervalMs: number;
   readonly #scheduler: Scheduler<Work>;
+  readonly #backpressure: Backpressure;
   readonly #partitions = new Map<string, PartitionState>();
   #timer: ReturnType<typeof setInterval> | undefined;
   #started = false;
@@ -75,6 +82,9 @@ export class Engine {
     this.#onHandlerError = options.onHandlerError;
     this.#onCommitError = options.onCommitError;
     this.#commitIntervalMs = commitIntervalMs;
+    this.#backpressure = new Backpressure(
+      options.maxBufferedMessages ?? DEFAULT_MAX_BUFFERED_MESSAGES,
+    );
     this.#scheduler = new Scheduler<Work>({
       concurrency: options.concurrency,
       process: (work) => this.#process(work),
@@ -174,6 +184,9 @@ export class Engine {
           tracker: new OffsetTracker(),
           lastCommitted: undefined,
         });
+        if (this.#backpressure.paused) {
+          this.#adapter.pause([tp]); // the buffer is still full: do not fetch it yet
+        }
       }
     }
   }
@@ -193,6 +206,7 @@ export class Engine {
       state.tracker.track(message.offset);
       this.#scheduler.push(toQueueKey(message.key, message), { message, tracker: state.tracker });
     }
+    this.#applyBackpressure();
   }
 
   async #process(work: Work): Promise<void> {
@@ -208,6 +222,17 @@ export class Engine {
       tracker.markDone(message.offset);
     } else {
       this.#onHandlerError(result.error, message);
+    }
+    this.#applyBackpressure();
+  }
+
+  /** Pause or resume fetching for every owned partition, based on how full the buffer is. */
+  #applyBackpressure(): void {
+    const action = this.#backpressure.update(this.#scheduler.inFlight + this.#scheduler.waiting);
+    if (action === 'pause') {
+      this.#adapter.pause([...this.#partitions.values()]);
+    } else if (action === 'resume' && this.#started) {
+      this.#adapter.resume([...this.#partitions.values()]);
     }
   }
 }
