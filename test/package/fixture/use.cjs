@@ -1,10 +1,31 @@
 // A CommonJS user: require()
 const assert = require('node:assert/strict');
-const { ParallelConsumerError } = require('parallel-kafka-consumer');
+const { Kafka } = require('kafkajs');
+const {
+  ParallelConsumer,
+  ParallelConsumerError,
+  HandlerError,
+  CommitError,
+} = require('parallel-kafka-consumer');
 
-const err = new ParallelConsumerError('boom');
-assert.ok(err instanceof Error);
-assert.equal(err.name, 'ParallelConsumerError');
+// The public API is there and usable with a real KafkaJS consumer (no broker needed).
+const consumer = new Kafka({ clientId: 'smoke', brokers: ['localhost:9092'] }).consumer({
+  groupId: 'smoke',
+});
+const parallel = new ParallelConsumer(consumer, { concurrency: 5 });
+assert.equal(typeof parallel.run, 'function');
+assert.equal(typeof parallel.stop, 'function');
+assert.equal(typeof parallel.on, 'function');
+
+// Mistakes are explained.
+assert.throws(() => new ParallelConsumer(consumer, { concurrency: 0 }), /options\.concurrency/);
+
+// Error classes and their hierarchy.
+assert.ok(
+  new HandlerError({ topic: 't', partition: 0, offset: '1' }, null) instanceof
+    ParallelConsumerError,
+);
+assert.ok(new CommitError(null) instanceof ParallelConsumerError);
 
 // Internal files must stay private.
 assert.throws(() => require('parallel-kafka-consumer/dist/errors.js'), {
