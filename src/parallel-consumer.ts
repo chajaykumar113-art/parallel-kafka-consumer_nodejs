@@ -4,14 +4,21 @@ import {
   type KafkaJsConsumer,
   type KafkaJsMessage,
 } from './adapters/kafkajs/kafkajs-adapter.js';
+import {
+  KafkaJsDeadLetterSink,
+  type KafkaJsProducer,
+} from './adapters/kafkajs/kafkajs-dead-letter.js';
 import type { ConsumedMessage } from './core/client-adapter.js';
-import { Engine } from './core/engine.js';
+import type { DeadLetterReason } from './core/dead-letter.js';
+import { Engine, type KeyFailureMode } from './core/engine.js';
 import { RetryPolicy } from './core/retry.js';
 import {
   CommitError,
+  DeadLetterError,
   HandlerError,
   ParallelConsumerError,
   ShutdownTimeoutError,
+  type MessagePosition,
 } from './errors.js';
 
 /** What your handler receives: the same payload as KafkaJS `eachMessage`. */
@@ -34,13 +41,33 @@ export interface ParallelConsumerOptions {
    */
   readonly maxBufferedMessages?: number;
   /**
-   * Waits between retries of a failed message. A failed message is retried until it succeeds;
-   * its key waits meanwhile, other keys keep running. Defaults: 1000 ms, doubling up to 30,000 ms.
+   * Retries of a failed message. Its key waits meanwhile; other keys keep running.
+   * Waits default to 1000 ms, doubling up to 30,000 ms.
    */
   readonly retry?: {
     readonly initialDelayMs?: number;
     readonly maxDelayMs?: number;
+    /**
+     * Attempts before the message goes to the dead-letter queue. Needs `dlq`; without a DLQ a
+     * message is retried until it succeeds. Default with a DLQ: 5.
+     */
+    readonly maxAttempts?: number;
   };
+  /**
+   * Dead-letter queue for messages that fail every attempt. They are written to `topic` with their
+   * original key, value and headers plus `dlq-*` headers (origin, reason, attempts, error), and
+   * then committed. The producer must be connected and the topic must exist.
+   */
+  readonly dlq?: {
+    readonly topic: string;
+    readonly producer: KafkaJsProducer;
+  };
+  /**
+   * After a message of a key goes to the DLQ: `'park-key'` (default) sends the key's later messages
+   * to the DLQ too, in order and unprocessed, so the key's order holds; `'continue'` keeps
+   * processing them. A key stays parked until its partition is reassigned (restart or rebalance).
+   */
+  readonly onKeyFailure?: KeyFailureMode;
   /**
    * The longest stop() waits for running handlers, in milliseconds. After that it commits what is
    * finished and stops; unfinished messages run again after the next start. Default: 30,000.
@@ -48,9 +75,18 @@ export interface ParallelConsumerOptions {
   readonly shutdownTimeoutMs?: number;
 }
 
+/** A message was written to the dead-letter queue. */
+export interface DeadLetterEvent extends MessagePosition {
+  /** `failed`: every attempt failed. `parked`: an earlier message of its key is in the DLQ. */
+  readonly reason: DeadLetterReason;
+  /** How many times the handler ran for it (0 when parked). */
+  readonly attempts: number;
+}
+
 /** Events emitted by {@link ParallelConsumer}. */
 export interface ParallelConsumerEvents {
-  error: [error: HandlerError | CommitError | ShutdownTimeoutError];
+  error: [error: HandlerError | CommitError | DeadLetterError | ShutdownTimeoutError];
+  dlq: [event: DeadLetterEvent];
 }
 
 const DEFAULTS = {
@@ -58,6 +94,7 @@ const DEFAULTS = {
   commitIntervalMs: 5000,
   maxBufferedMessages: 10_000,
   retry: { initialDelayMs: 1000, maxDelayMs: 30_000 },
+  onKeyFailure: 'park-key',
   shutdownTimeoutMs: 30_000,
 } as const;
 
@@ -65,26 +102,39 @@ interface ResolvedOptions {
   readonly concurrency: number;
   readonly commitIntervalMs: number;
   readonly maxBufferedMessages: number;
-  readonly retry: { readonly initialDelayMs: number; readonly maxDelayMs: number };
+  readonly retry: {
+    readonly initialDelayMs: number;
+    readonly maxDelayMs: number;
+    readonly maxAttempts: number;
+  };
+  readonly dlq: ParallelConsumerOptions['dlq'];
+  readonly onKeyFailure: KeyFailureMode;
   readonly shutdownTimeoutMs: number;
 }
 
+const fail = (message: string): never => {
+  throw new ParallelConsumerError(message);
+};
+
 function validate(options: ParallelConsumerOptions): ResolvedOptions {
+  const { dlq } = options;
+  const maxAttempts = options.retry?.maxAttempts ?? (dlq ? 5 : Number.POSITIVE_INFINITY);
   const merged: ResolvedOptions = {
     ...DEFAULTS,
     ...options,
-    retry: { ...DEFAULTS.retry, ...options.retry },
+    retry: { ...DEFAULTS.retry, ...options.retry, maxAttempts },
+    dlq,
   };
 
   if (!Number.isInteger(merged.concurrency) || merged.concurrency < 1) {
-    throw new ParallelConsumerError(
+    fail(
       `options.concurrency must be a whole number of at least 1, but got ${String(merged.concurrency)}. ` +
         'It is the number of messages processed at the same time, for example ' +
         '`new ParallelConsumer(consumer, { concurrency: 10 })`.',
     );
   }
   if (!Number.isFinite(merged.commitIntervalMs) || merged.commitIntervalMs <= 0) {
-    throw new ParallelConsumerError(
+    fail(
       `options.commitIntervalMs must be a positive number of milliseconds, but got ${String(merged.commitIntervalMs)}. ` +
         'Leave it out to use the default of 5000.',
     );
@@ -93,27 +143,65 @@ function validate(options: ParallelConsumerOptions): ResolvedOptions {
     !Number.isInteger(merged.maxBufferedMessages) ||
     merged.maxBufferedMessages < merged.concurrency
   ) {
-    throw new ParallelConsumerError(
+    fail(
       `options.maxBufferedMessages must be a whole number of at least concurrency (${String(merged.concurrency)}), ` +
         `but got ${String(merged.maxBufferedMessages)}. A smaller buffer would pause fetching before all ` +
         'concurrency slots can be used. Leave it out to use the default of 10,000.',
     );
   }
   if (!Number.isFinite(merged.shutdownTimeoutMs) || merged.shutdownTimeoutMs < 0) {
-    throw new ParallelConsumerError(
+    fail(
       `options.shutdownTimeoutMs must be zero or a positive number of milliseconds, but got ${String(merged.shutdownTimeoutMs)}. ` +
         'It is how long stop() waits for running handlers. Leave it out to use the default of 30,000.',
     );
   }
   try {
-    new RetryPolicy(merged.retry); // validates the retry settings
+    new RetryPolicy(merged.retry); // validates the waits
   } catch (error) {
-    throw new ParallelConsumerError(
+    fail(
       `options.${(error as Error).message} Leave retry out to use the defaults (1000 ms up to 30,000 ms).`,
     );
   }
+  if (
+    maxAttempts !== Number.POSITIVE_INFINITY &&
+    (!Number.isInteger(maxAttempts) || maxAttempts < 1)
+  ) {
+    fail(
+      `options.retry.maxAttempts must be a whole number of at least 1, but got ${String(maxAttempts)}.`,
+    );
+  }
+  if (Number.isFinite(maxAttempts) && !dlq) {
+    fail(
+      'options.retry.maxAttempts needs options.dlq: a message that gives up must go somewhere, ' +
+        'otherwise it would be skipped. Add `dlq: { topic, producer }`, or remove maxAttempts to ' +
+        'retry until success.',
+    );
+  }
+  if (dlq) {
+    if (typeof dlq.topic !== 'string' || dlq.topic.length === 0) {
+      fail(
+        'options.dlq.topic must be the name of an existing topic, for example "order-events.dlq".',
+      );
+    }
+    if (typeof dlq.producer !== 'object' || typeof dlq.producer.send !== 'function') {
+      fail(
+        'options.dlq.producer must be a connected KafkaJS producer, for example `kafka.producer()` ' +
+          'after `await producer.connect()`.',
+      );
+    }
+  }
+  const mode: unknown = merged.onKeyFailure; // types allow only two values; JavaScript users may pass anything
+  if (mode !== 'park-key' && mode !== 'continue') {
+    fail(`options.onKeyFailure must be 'park-key' or 'continue', but got ${JSON.stringify(mode)}.`);
+  }
   return merged;
 }
+
+const positionOf = (message: ConsumedMessage): MessagePosition => ({
+  topic: message.topic,
+  partition: message.partition,
+  offset: message.offset.toString(),
+});
 
 /**
  * Processes many messages of a partition at the same time while keeping order per key and
@@ -160,32 +248,32 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
       );
     }
 
+    const { retry, dlq } = this.#options;
     this.#engine = new Engine({
       adapter: new KafkaJsAdapter(this.#consumer),
       concurrency: this.#options.concurrency,
       commitIntervalMs: this.#options.commitIntervalMs,
       maxBufferedMessages: this.#options.maxBufferedMessages,
-      retry: this.#options.retry,
+      retry: { initialDelayMs: retry.initialDelayMs, maxDelayMs: retry.maxDelayMs },
+      maxAttempts: retry.maxAttempts,
+      ...(dlq ? { deadLetter: new KafkaJsDeadLetterSink(dlq.producer, dlq.topic) } : {}),
+      onKeyFailure: this.#options.onKeyFailure,
       shutdownTimeoutMs: this.#options.shutdownTimeoutMs,
-      onShutdownTimeout: (unfinished) => {
-        this.#report(new ShutdownTimeoutError(unfinished, this.#options.shutdownTimeoutMs));
-      },
       handler: (consumed: ConsumedMessage) => handler(consumed.original as MessagePayload),
       onHandlerError: (error, consumed, info) => {
-        this.#report(
-          new HandlerError(
-            {
-              topic: consumed.topic,
-              partition: consumed.partition,
-              offset: consumed.offset.toString(),
-            },
-            error,
-            info,
-          ),
-        );
+        this.#report(new HandlerError(positionOf(consumed), error, info));
       },
       onCommitError: (error) => {
         this.#report(new CommitError(error));
+      },
+      onDeadLetter: ({ message, reason, attempts }) => {
+        this.emit('dlq', { ...positionOf(message), reason, attempts });
+      },
+      onDeadLetterError: (error, consumed) => {
+        this.#report(new DeadLetterError(positionOf(consumed), error));
+      },
+      onShutdownTimeout: (unfinished) => {
+        this.#report(new ShutdownTimeoutError(unfinished, this.#options.shutdownTimeoutMs));
       },
     });
     await this.#engine.start();
@@ -201,7 +289,7 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
   }
 
   /** Emit an error; without an 'error' listener, warn instead of crashing the process. */
-  #report(error: HandlerError | CommitError | ShutdownTimeoutError): void {
+  #report(error: HandlerError | CommitError | DeadLetterError | ShutdownTimeoutError): void {
     if (this.listenerCount('error') > 0) {
       this.emit('error', error);
     } else {

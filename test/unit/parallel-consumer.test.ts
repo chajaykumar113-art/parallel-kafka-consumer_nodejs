@@ -1,9 +1,12 @@
 import type { ConsumerRunConfig, EachBatchPayload, KafkaMessage } from 'kafkajs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { KafkaJsConsumer } from '../../src/adapters/kafkajs/kafkajs-adapter.js';
+import type { KafkaJsProducer } from '../../src/adapters/kafkajs/kafkajs-dead-letter.js';
 import {
   CommitError,
+  DeadLetterError,
   HandlerError,
+  type DeadLetterEvent,
   ParallelConsumer,
   ParallelConsumerError,
   ShutdownTimeoutError,
@@ -175,6 +178,101 @@ describe('ParallelConsumer', () => {
     expect(errors).toEqual([expect.any(ShutdownTimeoutError)]);
     expect((errors[0] as ShutdownTimeoutError).unfinished).toBe(1);
     expect(fake.isStopped()).toBe(true);
+  });
+
+  describe('dead-letter queue', () => {
+    const producer = (failFirst = 0) => {
+      const sent: unknown[] = [];
+      let failures = failFirst;
+      return {
+        sent,
+        producer: {
+          send: (record: unknown) => {
+            if (failures > 0) {
+              failures--;
+              return Promise.reject(new Error('topic does not exist'));
+            }
+            sent.push(record);
+            return Promise.resolve([]);
+          },
+        } as unknown as KafkaJsProducer,
+      };
+    };
+
+    it('explains maxAttempts without a DLQ', () => {
+      expect(
+        () => new ParallelConsumer(fakeConsumer().consumer, { retry: { maxAttempts: 3 } }),
+      ).toThrow(/options\.retry\.maxAttempts needs options\.dlq/);
+    });
+
+    it('explains a wrong DLQ topic, producer or attempts', () => {
+      const { producer: ok } = producer();
+      const make = (options: object) => () =>
+        new ParallelConsumer(fakeConsumer().consumer, options);
+
+      expect(make({ dlq: { topic: '', producer: ok } })).toThrow(/options\.dlq\.topic/);
+      expect(make({ dlq: { topic: 'x.dlq', producer: {} } })).toThrow(/options\.dlq\.producer/);
+      expect(make({ dlq: { topic: 'x.dlq', producer: ok }, retry: { maxAttempts: 0 } })).toThrow(
+        /options\.retry\.maxAttempts must be a whole number/,
+      );
+    });
+
+    it('explains an unknown onKeyFailure', () => {
+      expect(
+        () =>
+          new ParallelConsumer(fakeConsumer().consumer, {
+            onKeyFailure: 'skip' as unknown as 'continue',
+          }),
+      ).toThrow(/options\.onKeyFailure must be 'park-key' or 'continue', but got "skip"/);
+    });
+
+    it('sends a message to the DLQ after maxAttempts and emits a dlq event', async () => {
+      const fake = fakeConsumer();
+      const { producer: dlqProducer, sent } = producer();
+      const events: DeadLetterEvent[] = [];
+      const parallel = new ParallelConsumer(fake.consumer, {
+        retry: { initialDelayMs: 1, maxDelayMs: 2, maxAttempts: 2 },
+        dlq: { topic: 'order-events.dlq', producer: dlqProducer },
+      });
+      parallel.on('error', () => undefined);
+      parallel.on('dlq', (event) => events.push(event));
+      await parallel.run(() => {
+        throw new Error('poison');
+      });
+
+      fake.assign(0);
+      await fake.deliver(0, [fake.message('4', 'a')]);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await parallel.stop();
+
+      expect(events).toEqual([
+        { topic: TOPIC, partition: 0, offset: '4', reason: 'failed', attempts: 2 },
+      ]);
+      expect(sent).toHaveLength(1);
+      expect(fake.commits).toEqual([[{ topic: TOPIC, partition: 0, offset: '5' }]]);
+    });
+
+    it('reports a failed DLQ write as a DeadLetterError and retries it', async () => {
+      const fake = fakeConsumer();
+      const { producer: dlqProducer, sent } = producer(1);
+      const errors: unknown[] = [];
+      const parallel = new ParallelConsumer(fake.consumer, {
+        retry: { initialDelayMs: 1, maxDelayMs: 2, maxAttempts: 1 },
+        dlq: { topic: 'order-events.dlq', producer: dlqProducer },
+      });
+      parallel.on('error', (error) => errors.push(error));
+      await parallel.run(() => {
+        throw new Error('poison');
+      });
+
+      fake.assign(0);
+      await fake.deliver(0, [fake.message('0', 'a')]);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      await parallel.stop();
+
+      expect(errors.some((e) => e instanceof DeadLetterError)).toBe(true);
+      expect(sent).toHaveLength(1); // stored on the second try
+    });
   });
 
   it('explains a missing or wrong consumer', () => {

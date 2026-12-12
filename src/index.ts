@@ -3,6 +3,7 @@
 
 export {
   ParallelConsumer,
+  type DeadLetterEvent,
   type MessageHandler,
   type MessagePayload,
   type ParallelConsumerEvents,
@@ -10,6 +11,7 @@ export {
 } from './parallel-consumer.js';
 export {
   CommitError,
+  DeadLetterError,
   HandlerError,
   ParallelConsumerError,
   ShutdownTimeoutError,
