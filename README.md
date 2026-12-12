@@ -3,7 +3,7 @@
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
 > **Status: pre-release, not on npm yet.** The API below works and is tested against a real Kafka
-> cluster. Retries, backpressure and a dead-letter queue are being added before the first release;
+> cluster. Retries and a dead-letter queue are being added before the first release;
 > see [Current limitations](#current-limitations).
 
 ## Why
@@ -62,10 +62,11 @@ Messages without a key have no order to keep and run fully in parallel.
 
 `consumer` is a KafkaJS consumer, connected and subscribed. Options, all optional:
 
-| Option             | Default | Meaning                                                                                                           |
-| ------------------ | ------- | ----------------------------------------------------------------------------------------------------------------- |
-| `concurrency`      | `10`    | Messages processed at the same time, across all partitions. Set it close to what your database or API can handle. |
-| `commitIntervalMs` | `5000`  | How often finished progress is committed to Kafka.                                                                |
+| Option                | Default | Meaning                                                                                                                                                                                    |
+| --------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `concurrency`         | `10`    | Messages processed at the same time, across all partitions. Set it close to what your database or API can handle.                                                                          |
+| `commitIntervalMs`    | `5000`  | How often finished progress is committed to Kafka.                                                                                                                                         |
+| `maxBufferedMessages` | `10000` | The most messages held in memory, queued or running. When full, fetching pauses until half are done, so memory stays bounded however large the backlog is. Must be at least `concurrency`. |
 
 Invalid options throw a `ParallelConsumerError` that says what is wrong and how to fix it.
 
@@ -96,7 +97,6 @@ Being fixed before the first release:
 
 - **No retries yet.** When a handler fails, the error is reported and the commit point holds, so the
   message is processed again after a restart, but the key's next messages continue meanwhile.
-- **No backpressure yet.** Very large backlogs are held in memory.
 - **No dead-letter queue yet.**
 - **KafkaJS only** for now; other clients come later.
 
