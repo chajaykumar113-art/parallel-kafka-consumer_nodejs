@@ -1,5 +1,10 @@
 # parallel-kafka-consumer
 
+[![CI](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](package.json)
+[![Types: included](https://img.shields.io/badge/types-included-blue.svg)](#api)
+
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
 > **Status: pre-release, not on npm yet.** Everything below works and is tested against a real
@@ -19,6 +24,19 @@ you need:
   never skips a message.
 - **No lost work on rebalance.** Queued work of partitions taken away is dropped and re-delivered
   to the new owner.
+
+And the parts every production consumer needs, built in:
+
+| Feature              | What you get                                                                                       |
+| -------------------- | -------------------------------------------------------------------------------------------------- |
+| Retries              | Exponential backoff with jitter; the key waits, other keys keep running.                           |
+| Dead-letter queue    | After `retry.maxAttempts`, the message goes to a DLQ topic with `dlq-*` headers.                   |
+| Park key             | Later events of a failed key follow it to the DLQ, so you never process PAID after a lost CREATED. |
+| Handler timeout      | `handlerTimeoutMs` aborts slow attempts through an `AbortSignal`, without breaking key order.      |
+| Backpressure         | Fetching pauses when `maxBufferedMessages` are held, so memory stays bounded.                      |
+| Graceful stop        | `stop()` finishes running work up to a time limit, commits, then leaves the group.                 |
+| Typed errors         | `HandlerError`, `CommitError`, `DeadLetterError` … with position, never message contents.          |
+| ESM, CommonJS, types | One package for `import`, `require` and TypeScript.                                                |
 
 Delivery is at-least-once: after a crash some messages can run again, so handlers should be
 idempotent.
@@ -73,12 +91,18 @@ Messages without a key have no order to keep and run fully in parallel.
 | `dlq.producer`         | none                         | A connected KafkaJS producer used to write to `dlq.topic`.                                                                                                                                 |
 | `onKeyFailure`         | `'park-key'`                 | After a message of a key goes to the DLQ: `'park-key'` sends the key's later messages to the DLQ too, in order, unprocessed; `'continue'` keeps processing them.                           |
 | `shutdownTimeoutMs`    | `30000`                      | The longest `stop()` waits for running handlers. Unfinished messages are not committed and run again after the next start.                                                                 |
+| `handlerTimeoutMs`     | off                          | The longest one handler attempt may run. A slower attempt counts as failed (retried, then the DLQ) and its `signal` is aborted. See [Handler timeout](#handler-timeout).                   |
 
 Invalid options throw a `ParallelConsumerError` that says what is wrong and how to fix it.
 
 ### `parallel.run(handler)`
 
 Starts consuming. Resolves once the consumer is running. Call it once.
+
+The handler gets two arguments: the same payload as KafkaJS `eachMessage` (`topic`, `partition`,
+`message`) and a context with `signal` (an `AbortSignal`, aborted when `handlerTimeoutMs` passes)
+and `attempt` (1 for the first try, 2 for the first retry, and so on). The second argument is
+optional to use.
 
 ### `parallel.stop()`
 
@@ -103,6 +127,26 @@ A failed message is retried with backoff (1 s, 2 s, 4 s … up to 30 s, with jit
 succeeds. Meanwhile its key waits, so events of that key never run out of order, and other keys
 keep running. The commit point stays before the failing message, so a crash or restart never
 skips it. `stop()` cancels waiting retries; those messages run again after the next start.
+
+### Handler timeout
+
+```ts
+const parallel = new ParallelConsumer(consumer, { handlerTimeoutMs: 10_000 });
+
+await parallel.run(async ({ message }, { signal }) => {
+  await fetch(paymentApiUrl, { method: 'POST', body: message.value, signal });
+});
+```
+
+When an attempt runs longer than `handlerTimeoutMs`, its `signal` is aborted and a `HandlerError`
+is emitted at once, with a `HandlerTimeoutError` as `cause`. The attempt counts as failed: it is
+retried with backoff, and with a DLQ it goes there after `retry.maxAttempts`.
+
+JavaScript cannot stop a running promise, so the library cannot kill your handler. It waits until
+the timed-out run really ends before the key's retry or next message starts; that keeps the key's
+order. Pass `signal` to every call that can hang (`fetch`, database drivers, `setTimeout` from
+`node:timers/promises`), so a timed-out run ends quickly. A handler that ignores the signal and
+never returns keeps its key blocked, but you are told about it.
 
 ### Dead-letter queue
 
@@ -138,6 +182,7 @@ warnings instead of crashing the process.
 | `HandlerError`         | Your handler threw. Has `topic`, `partition`, `offset`, `attempt`, `willRetry` and the original error in `cause`; never the message contents. The message is retried until it succeeds, and the commit point does not move past it meanwhile. |
 | `CommitError`          | A commit to Kafka failed. The same offsets are retried on the next commit.                                                                                                                                                                    |
 | `DeadLetterError`      | Writing to the DLQ failed. Has `topic`, `partition`, `offset`. It is retried; the offset is not committed until the message is stored.                                                                                                        |
+| `HandlerTimeoutError`  | Never emitted alone: it is the `cause` of a `HandlerError` when an attempt passed `handlerTimeoutMs`. Has `timeoutMs`.                                                                                                                        |
 | `ShutdownTimeoutError` | `stop()` reached `shutdownTimeoutMs` with handlers still running. Has `unfinished` (how many). Their messages run again after the next start.                                                                                                 |
 
 All errors extend `ParallelConsumerError`. Besides `'error'`, the `'dlq'` event fires for every
@@ -149,7 +194,8 @@ Known limitations:
 
 - **A message that always fails is retried forever without a DLQ**, keeping one concurrency slot
   busy; set `retry.maxAttempts` and `dlq` to give up after a number of attempts.
-- **No per-message timeout yet.** A handler that never returns holds its key until `stop()`.
+- **A handler cannot be killed.** After `handlerTimeoutMs` the key waits until the run ends, so
+  pass `signal` to the calls that can hang.
 - **KafkaJS only** for now; other clients come later.
 
 ## How it works
