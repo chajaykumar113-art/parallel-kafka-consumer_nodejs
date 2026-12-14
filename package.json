@@ -10,7 +10,15 @@
     "concurrency",
     "ordering",
     "offset",
-    "commit"
+    "commit",
+    "key-ordered",
+    "kafka-consumer",
+    "parallel-consumer",
+    "backpressure",
+    "retry",
+    "dead-letter-queue",
+    "dlq",
+    "typescript"
   ],
   "author": "ajay kumar ch",
   "license": "MIT",
