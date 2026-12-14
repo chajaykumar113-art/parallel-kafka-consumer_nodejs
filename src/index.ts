@@ -4,6 +4,7 @@
 export {
   ParallelConsumer,
   type DeadLetterEvent,
+  type HandlerContext,
   type MessageHandler,
   type MessagePayload,
   type ParallelConsumerEvents,
@@ -13,6 +14,7 @@ export {
   CommitError,
   DeadLetterError,
   HandlerError,
+  HandlerTimeoutError,
   ParallelConsumerError,
   ShutdownTimeoutError,
   type AttemptDetails,

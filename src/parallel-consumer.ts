@@ -10,7 +10,7 @@ import {
 } from './adapters/kafkajs/kafkajs-dead-letter.js';
 import type { ConsumedMessage } from './core/client-adapter.js';
 import type { DeadLetterReason } from './core/dead-letter.js';
-import { Engine, type KeyFailureMode } from './core/engine.js';
+import { Engine, type AttemptContext, type KeyFailureMode } from './core/engine.js';
 import { RetryPolicy } from './core/retry.js';
 import {
   CommitError,
@@ -24,8 +24,18 @@ import {
 /** What your handler receives: the same payload as KafkaJS `eachMessage`. */
 export type MessagePayload = KafkaJsMessage;
 
-/** Your code for one message. Messages with the same key are never run at the same time. */
-export type MessageHandler = (payload: MessagePayload) => Promise<void> | void;
+/** The second argument of your handler: details of the current attempt. */
+export type HandlerContext = AttemptContext;
+
+/**
+ * Your code for one message. Messages with the same key are never run at the same time.
+ * The second argument is optional to use: `context.signal` aborts when handlerTimeoutMs passes,
+ * and `context.attempt` is 1 for the first try, 2 for the first retry, and so on.
+ */
+export type MessageHandler = (
+  payload: MessagePayload,
+  context: HandlerContext,
+) => Promise<void> | void;
 
 export interface ParallelConsumerOptions {
   /**
@@ -73,6 +83,13 @@ export interface ParallelConsumerOptions {
    * finished and stops; unfinished messages run again after the next start. Default: 30,000.
    */
   readonly shutdownTimeoutMs?: number;
+  /**
+   * The longest one handler attempt may run, in milliseconds. Off by default. When it passes, the
+   * attempt counts as failed (retried, then the DLQ) and `context.signal` is aborted: pass the
+   * signal to calls that can hang, such as `fetch(url, { signal })`. Later work of the same key
+   * starts only after the timed-out run really ends, so key order holds.
+   */
+  readonly handlerTimeoutMs?: number;
 }
 
 /** A message was written to the dead-letter queue. */
@@ -110,6 +127,7 @@ interface ResolvedOptions {
   readonly dlq: ParallelConsumerOptions['dlq'];
   readonly onKeyFailure: KeyFailureMode;
   readonly shutdownTimeoutMs: number;
+  readonly handlerTimeoutMs: number | undefined;
 }
 
 const fail = (message: string): never => {
@@ -124,6 +142,7 @@ function validate(options: ParallelConsumerOptions): ResolvedOptions {
     ...options,
     retry: { ...DEFAULTS.retry, ...options.retry, maxAttempts },
     dlq,
+    handlerTimeoutMs: options.handlerTimeoutMs,
   };
 
   if (!Number.isInteger(merged.concurrency) || merged.concurrency < 1) {
@@ -153,6 +172,18 @@ function validate(options: ParallelConsumerOptions): ResolvedOptions {
     fail(
       `options.shutdownTimeoutMs must be zero or a positive number of milliseconds, but got ${String(merged.shutdownTimeoutMs)}. ` +
         'It is how long stop() waits for running handlers. Leave it out to use the default of 30,000.',
+    );
+  }
+  const { handlerTimeoutMs } = merged;
+  if (
+    handlerTimeoutMs !== undefined &&
+    (typeof handlerTimeoutMs !== 'number' ||
+      !Number.isFinite(handlerTimeoutMs) ||
+      handlerTimeoutMs <= 0)
+  ) {
+    fail(
+      `options.handlerTimeoutMs must be a positive number of milliseconds, but got ${String(handlerTimeoutMs)}. ` +
+        'It is the longest one handler attempt may run. Leave it out for no limit.',
     );
   }
   try {
@@ -259,7 +290,11 @@ export class ParallelConsumer extends EventEmitter<ParallelConsumerEvents> {
       ...(dlq ? { deadLetter: new KafkaJsDeadLetterSink(dlq.producer, dlq.topic) } : {}),
       onKeyFailure: this.#options.onKeyFailure,
       shutdownTimeoutMs: this.#options.shutdownTimeoutMs,
-      handler: (consumed: ConsumedMessage) => handler(consumed.original as MessagePayload),
+      ...(this.#options.handlerTimeoutMs === undefined
+        ? {}
+        : { handlerTimeoutMs: this.#options.handlerTimeoutMs }),
+      handler: (consumed: ConsumedMessage, context) =>
+        handler(consumed.original as MessagePayload, context),
       onHandlerError: (error, consumed, info) => {
         this.#report(new HandlerError(positionOf(consumed), error, info));
       },

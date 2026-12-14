@@ -6,6 +6,7 @@ import {
   CommitError,
   DeadLetterError,
   HandlerError,
+  HandlerTimeoutError,
   type DeadLetterEvent,
   ParallelConsumer,
   ParallelConsumerError,
@@ -376,6 +377,47 @@ describe('ParallelConsumer', () => {
     expect(calls).toBe(3);
     expect(errors.map((e) => e.attempt)).toEqual([1, 2]);
     expect(fake.commits).toEqual([[{ topic: TOPIC, partition: 0, offset: '1' }]]);
+  });
+
+  describe('handlerTimeoutMs', () => {
+    it('explains an invalid time limit', () => {
+      for (const handlerTimeoutMs of [0, -1, 'soon' as unknown as number]) {
+        expect(() => new ParallelConsumer(fakeConsumer().consumer, { handlerTimeoutMs })).toThrow(
+          /options\.handlerTimeoutMs must be a positive number of milliseconds/,
+        );
+      }
+    });
+
+    it('aborts a slow attempt, reports a HandlerTimeoutError, then retries', async () => {
+      const fake = fakeConsumer();
+      const errors: HandlerError[] = [];
+      const parallel = new ParallelConsumer(fake.consumer, {
+        handlerTimeoutMs: 20,
+        retry: { initialDelayMs: 1, maxDelayMs: 2 },
+      });
+      parallel.on('error', (error) => errors.push(error as HandlerError));
+      await parallel.run(async (_payload, { signal, attempt }) => {
+        if (attempt === 1) {
+          // A well-behaved slow call: it gives up when the signal aborts.
+          await new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              reject(signal.reason as Error);
+            });
+          });
+        }
+      });
+
+      fake.assign(0);
+      await fake.deliver(0, [fake.message('0', 'a')]);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await parallel.stop();
+
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({ attempt: 1, willRetry: true, offset: '0' });
+      expect(errors[0]?.cause).toBeInstanceOf(HandlerTimeoutError);
+      expect(errors[0]?.cause).toMatchObject({ timeoutMs: 20 });
+      expect(fake.commits).toEqual([[{ topic: TOPIC, partition: 0, offset: '1' }]]);
+    });
   });
 
   it('explains invalid retry settings', () => {

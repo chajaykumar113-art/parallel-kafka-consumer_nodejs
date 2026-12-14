@@ -2,6 +2,7 @@
 import { Kafka } from 'kafkajs';
 import {
   HandlerError,
+  HandlerTimeoutError,
   ParallelConsumer,
   type MessageHandler,
   type ParallelConsumerOptions,
@@ -10,18 +11,26 @@ import {
 const kafka = new Kafka({ clientId: 'order-service', brokers: ['localhost:9092'] });
 const consumer = kafka.consumer({ groupId: 'order-service' });
 
-const options: ParallelConsumerOptions = { concurrency: 50 };
+const options: ParallelConsumerOptions = { concurrency: 50, handlerTimeoutMs: 10_000 };
 export const parallel = new ParallelConsumer(consumer, options);
 
 parallel.on('error', (error) => {
   if (error instanceof HandlerError) {
     const where: string = `${error.topic}[${String(error.partition)}]@${error.offset}`;
     void where;
+    if (error.cause instanceof HandlerTimeoutError) {
+      const limit: number = error.cause.timeoutMs;
+      void limit;
+    }
   }
 });
 
-const handler: MessageHandler = async ({ topic, partition, message }) => {
+const handler: MessageHandler = async ({ topic, partition, message }, { signal, attempt }) => {
   const value: Buffer | null = message.value;
+  const aborted: boolean = signal.aborted;
+  const tries: number = attempt;
+  void aborted;
+  void tries;
   void topic;
   void partition;
   void value;

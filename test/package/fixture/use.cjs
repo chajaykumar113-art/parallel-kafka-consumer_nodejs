@@ -6,6 +6,7 @@ const {
   ParallelConsumerError,
   HandlerError,
   CommitError,
+  HandlerTimeoutError,
 } = require('parallel-kafka-consumer');
 
 // The public API is there and usable with a real KafkaJS consumer (no broker needed).
@@ -26,6 +27,7 @@ assert.ok(
     ParallelConsumerError,
 );
 assert.ok(new CommitError(null) instanceof ParallelConsumerError);
+assert.ok(new HandlerTimeoutError(1000) instanceof ParallelConsumerError);
 
 // Internal files must stay private.
 assert.throws(() => require('parallel-kafka-consumer/dist/errors.js'), {
