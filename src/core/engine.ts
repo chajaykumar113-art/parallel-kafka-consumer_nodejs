@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { ParallelConsumerError } from '../errors.js';
+import { HandlerTimeoutError, ParallelConsumerError } from '../errors.js';
 import { Backpressure } from './backpressure.js';
 import type { DeadLetterReason, DeadLetterRecord, DeadLetterSink } from './dead-letter.js';
 import type {
@@ -26,6 +26,14 @@ export interface AttemptInfo {
   readonly willRetry: boolean;
 }
 
+/** What the handler gets besides the message, for one attempt. */
+export interface AttemptContext {
+  /** Aborted when the attempt runs longer than handlerTimeoutMs. Pass it on to cancel the work. */
+  readonly signal: AbortSignal;
+  /** 1 for the first try, 2 for the first retry, and so on. */
+  readonly attempt: number;
+}
+
 /** What to do with later messages of a key whose message went to the DLQ (ADR 0004). */
 export type KeyFailureMode = 'park-key' | 'continue';
 
@@ -48,7 +56,12 @@ export interface EngineOptions {
   /** The most messages processed at the same time, across all partitions. */
   readonly concurrency: number;
   /** The user's handler for one message. */
-  readonly handler: (message: ConsumedMessage) => Promise<void> | void;
+  readonly handler: (message: ConsumedMessage, context: AttemptContext) => Promise<void> | void;
+  /**
+   * The longest one handler attempt may run, in milliseconds. Off when left out. A timed-out
+   * attempt counts as failed, but its key's next attempt or message starts only once it settles.
+   */
+  readonly handlerTimeoutMs?: number;
   /** How often finished progress is committed. Default 5000 ms. */
   readonly commitIntervalMs?: number;
   /** Pause fetching once this many messages are queued or running. Default 10,000. */
@@ -76,7 +89,7 @@ export interface EngineOptions {
   readonly shutdownTimeoutMs?: number;
   /** stop() gave up waiting: this many handlers were still running. */
   readonly onShutdownTimeout?: (unfinished: number) => void;
-  /** For tests: how to wait between retries. */
+  /** For tests: how to wait between retries and for handler timeouts. */
   readonly sleep?: Sleep;
 }
 
@@ -107,6 +120,8 @@ const partitionId = (tp: TopicPartition): string => `${tp.topic}\u0000${String(t
  * - A failed message is retried with backoff until it succeeds. Its key waits meanwhile, so the
  *   key's order holds; other keys keep running. Stopping cancels the waits.
  * - stop() starts no new messages, waits for running ones up to a time limit, then commits.
+ * - With handlerTimeoutMs, an attempt that runs too long is aborted and counts as failed; its key
+ *   waits until it really settles, because JavaScript cannot stop a running promise.
  * - With a DLQ, a message that fails maxAttempts times goes there, and later messages of its key
  *   follow it unprocessed (park-key) until the partition is reassigned (ADR 0004).
  *
@@ -115,6 +130,7 @@ const partitionId = (tp: TopicPartition): string => `${tp.topic}\u0000${String(t
 export class Engine {
   readonly #adapter: ClientAdapter;
   readonly #handler: EngineOptions['handler'];
+  readonly #handlerTimeoutMs: number | undefined;
   readonly #onHandlerError: EngineOptions['onHandlerError'];
   readonly #onCommitError: EngineOptions['onCommitError'];
   readonly #commitIntervalMs: number;
@@ -154,6 +170,17 @@ export class Engine {
     }
     this.#shutdownTimeoutMs = shutdownTimeoutMs;
     this.#onShutdownTimeout = options.onShutdownTimeout ?? (() => undefined);
+
+    const { handlerTimeoutMs } = options;
+    if (
+      handlerTimeoutMs !== undefined &&
+      (!Number.isFinite(handlerTimeoutMs) || handlerTimeoutMs <= 0)
+    ) {
+      throw new ParallelConsumerError(
+        `handlerTimeoutMs must be a positive number of milliseconds, but got ${String(handlerTimeoutMs)}.`,
+      );
+    }
+    this.#handlerTimeoutMs = handlerTimeoutMs;
 
     this.#adapter = options.adapter;
     this.#handler = options.handler;
@@ -371,13 +398,14 @@ export class Engine {
       if (!this.#owns(work)) {
         return;
       }
+      const lastAttempt = attempt >= this.#maxAttempts;
       try {
-        await this.#handler(work.message);
+        await this.#runAttempt(work.message, attempt, (error) => {
+          const willRetry = !lastAttempt && !this.#isStopping(); // stopping can begin meanwhile
+          this.#onHandlerError(error, work.message, { attempt, willRetry });
+        });
         return;
       } catch (error) {
-        const lastAttempt = attempt >= this.#maxAttempts;
-        const willRetry = !lastAttempt && !this.#isStopping(); // stopping can begin meanwhile
-        this.#onHandlerError(error, work.message, { attempt, willRetry });
         if (this.#isStopping()) {
           throw error;
         }
@@ -400,6 +428,57 @@ export class Engine {
         }
       }
     }
+  }
+
+  /**
+   * Run the handler once. Reports a failure through `report` and rejects with it.
+   *
+   * With handlerTimeoutMs: when the limit passes first, the attempt's signal is aborted and the
+   * timeout is reported at once. JavaScript cannot stop the running promise, so this then waits
+   * until it settles before rejecting: the key stays busy, and no later work of the key overlaps it.
+   */
+  async #runAttempt(
+    message: ConsumedMessage,
+    attempt: number,
+    report: (error: unknown) => void,
+  ): Promise<void> {
+    const attemptSignal = new AbortController();
+    const run = (async () => {
+      await this.#handler(message, { signal: attemptSignal.signal, attempt });
+    })();
+
+    const timeoutMs = this.#handlerTimeoutMs;
+    if (timeoutMs === undefined) {
+      try {
+        await run;
+      } catch (error) {
+        report(error);
+        throw error;
+      }
+      return;
+    }
+
+    const limit = new AbortController();
+    const timedOut = this.#sleep(timeoutMs, limit.signal).then(() => true);
+    let expired: boolean;
+    try {
+      expired = await Promise.race([run.then(() => false), timedOut]);
+    } catch (error) {
+      report(error); // the handler failed before the limit
+      throw error;
+    } finally {
+      limit.abort();
+      timedOut.catch(() => undefined); // the cancelled limit rejects; nothing to report
+    }
+    if (!expired) {
+      return;
+    }
+
+    const timeout = new HandlerTimeoutError(timeoutMs);
+    attemptSignal.abort(timeout);
+    report(timeout);
+    await run.catch(() => undefined); // its own result no longer counts: the attempt timed out
+    throw timeout;
   }
 
   /** Write to the DLQ, retrying with backoff until it is stored. Rejects only when stopping. */

@@ -7,8 +7,14 @@ import type {
   TopicPartition,
 } from '../../../src/core/client-adapter.js';
 import type { DeadLetterRecord, DeadLetterSink } from '../../../src/core/dead-letter.js';
-import { Engine, type AttemptInfo, type EngineOptions } from '../../../src/core/engine.js';
-import { ParallelConsumerError } from '../../../src/errors.js';
+import {
+  Engine,
+  type AttemptContext,
+  type AttemptInfo,
+  type EngineOptions,
+  type Sleep,
+} from '../../../src/core/engine.js';
+import { HandlerTimeoutError, ParallelConsumerError } from '../../../src/errors.js';
 
 const TOPIC = 'order-events';
 
@@ -100,14 +106,16 @@ async function setup(options: Partial<EngineOptions> = {}) {
   const handlerErrors: unknown[] = [];
   const attempts: AttemptInfo[] = [];
   const commitErrors: unknown[] = [];
+  const contexts: AttemptContext[] = [];
 
   const engine = new Engine({
     adapter,
     concurrency: 10,
-    handler: (message) =>
+    handler: (message, context) =>
       new Promise<void>((resolve, reject) => {
         const id = message.original as string;
         started.push(id);
+        contexts.push(context);
         pending.set(id, { resolve, reject });
       }),
     onHandlerError: (error, _message, info) => {
@@ -148,7 +156,33 @@ async function setup(options: Partial<EngineOptions> = {}) {
     attempts,
     commitErrors,
     commitsFor,
+    contexts,
   };
+}
+
+const TIMEOUT_MS = 50_000; // longer than any retry wait, so the fake clock can tell them apart
+
+/** A fake clock for handler timeouts: retry waits pass at once, time limits pass on expire(). */
+function timeoutClock() {
+  const limits: { expire: () => void; signal: AbortSignal }[] = [];
+  const sleep: Sleep = (ms, signal) => {
+    if (ms !== TIMEOUT_MS) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      limits.push({ expire: resolve, signal });
+      signal.addEventListener('abort', () => {
+        reject(new Error('aborted'));
+      });
+    });
+  };
+  const expire = async (): Promise<void> => {
+    for (const limit of limits.splice(0)) {
+      limit.expire();
+    }
+    await flush();
+  };
+  return { sleep, expire, limits };
 }
 
 describe('Engine', () => {
@@ -776,6 +810,118 @@ describe('Engine', () => {
       expect(() => make({ maxAttempts: 2.5, deadLetter: new FakeSink() })).toThrow(
         ParallelConsumerError,
       );
+    });
+  });
+
+  describe('handler timeout', () => {
+    const boom = new Error('payment API down');
+
+    it('rejects an invalid time limit', () => {
+      for (const handlerTimeoutMs of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+        expect(
+          () =>
+            new Engine({
+              adapter: new FakeAdapter(),
+              concurrency: 1,
+              handler: () => undefined,
+              onHandlerError: () => undefined,
+              onCommitError: () => undefined,
+              handlerTimeoutMs,
+            }),
+        ).toThrow(ParallelConsumerError);
+      }
+    });
+
+    it('gives the handler its attempt number and a signal', async () => {
+      const { adapter, fail, contexts } = await setup();
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+      await fail('2:0', boom); // retried at once
+
+      expect(contexts.map((c) => c.attempt)).toEqual([1, 2]);
+      expect(contexts.every((c) => !c.signal.aborted)).toBe(true);
+    });
+
+    it('aborts a slow attempt, reports it at once, and waits for it before retrying', async () => {
+      const clock = timeoutClock();
+      const { adapter, started, finish, handlerErrors, attempts, contexts, commitsFor, engine } =
+        await setup({ handlerTimeoutMs: TIMEOUT_MS, sleep: clock.sleep });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'a']);
+
+      await clock.expire();
+
+      expect(handlerErrors).toHaveLength(1);
+      expect(handlerErrors[0]).toBeInstanceOf(HandlerTimeoutError);
+      expect(attempts).toEqual([{ attempt: 1, willRetry: true }]);
+      expect(contexts[0]?.signal.aborted).toBe(true);
+      expect(contexts[0]?.signal.reason).toBe(handlerErrors[0]);
+      expect(started).toEqual(['2:0']); // still running: no retry, no next message of the key
+
+      await finish('2:0'); // the old run ends late; it still counts as failed
+      expect(started).toEqual(['2:0', '2:0']);
+      expect(contexts[1]?.attempt).toBe(2);
+
+      await finish('2:0'); // the retry succeeds: now the key moves on
+      expect(started).toEqual(['2:0', '2:0', '2:1']);
+      await finish('2:1');
+      await engine.commit();
+      expect(commitsFor(2).at(-1)).toBe(2n);
+    });
+
+    it('reports a timed-out run only once, even if it fails later', async () => {
+      const clock = timeoutClock();
+      const { adapter, fail, handlerErrors } = await setup({
+        handlerTimeoutMs: TIMEOUT_MS,
+        sleep: clock.sleep,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      await clock.expire();
+      await fail('2:0', boom); // the abandoned run rejects afterwards
+
+      expect(handlerErrors).toHaveLength(1);
+      expect(handlerErrors[0]).toBeInstanceOf(HandlerTimeoutError);
+    });
+
+    it('cancels the time limit when the handler finishes or fails first', async () => {
+      const clock = timeoutClock();
+      const { adapter, finish, fail, handlerErrors } = await setup({
+        handlerTimeoutMs: TIMEOUT_MS,
+        sleep: clock.sleep,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a'], [1, 'b']);
+      const [first, second] = clock.limits;
+
+      await finish('2:0');
+      await fail('2:1', boom);
+
+      expect(first?.signal.aborted).toBe(true);
+      expect(second?.signal.aborted).toBe(true);
+      expect(handlerErrors).toEqual([boom]); // a normal failure, not a timeout
+    });
+
+    it('sends a message that times out on every attempt to the DLQ', async () => {
+      const clock = timeoutClock();
+      const sink = new FakeSink();
+      const { adapter, finish } = await setup({
+        handlerTimeoutMs: TIMEOUT_MS,
+        sleep: clock.sleep,
+        maxAttempts: 2,
+        deadLetter: sink,
+      });
+      adapter.assign(2);
+      adapter.deliver(2, [0, 'a']);
+
+      await clock.expire();
+      await finish('2:0'); // attempt 1 settles late: attempt 2 starts
+      await clock.expire();
+      await finish('2:0'); // attempt 2 settles late: out of attempts
+
+      expect(sink.summary).toEqual(['0:failed:2']);
+      expect(sink.records[0]?.error).toBeInstanceOf(HandlerTimeoutError);
     });
   });
 
