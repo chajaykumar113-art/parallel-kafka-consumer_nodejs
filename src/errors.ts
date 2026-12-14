@@ -121,3 +121,25 @@ export class DeadLetterError extends ParallelConsumerError {
     this.offset = position.offset;
   }
 }
+
+/**
+ * A handler attempt ran longer than handlerTimeoutMs. It arrives as the `cause` of a
+ * {@link HandlerError} and counts as a failed attempt (retried, then the dead-letter queue).
+ *
+ * The attempt's AbortSignal is aborted. JavaScript cannot stop a running promise, so the next
+ * attempt or message of the same key starts only after this run settles: key order holds.
+ */
+export class HandlerTimeoutError extends ParallelConsumerError {
+  /** The limit that was passed, in milliseconds. */
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(
+      `The handler did not finish within handlerTimeoutMs (${String(timeoutMs)} ms), so its AbortSignal ` +
+        'was aborted. Later work of the same key waits until this run settles. If the handler needs ' +
+        'longer, raise handlerTimeoutMs; if it hangs, pass the signal to the calls that can hang.',
+    );
+    this.name = 'HandlerTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
