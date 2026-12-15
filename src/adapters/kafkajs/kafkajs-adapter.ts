@@ -10,7 +10,7 @@ import type {
 /** The part of a KafkaJS consumer the adapter uses (only what it needs). */
 export type KafkaJsConsumer = Pick<
   Consumer,
-  'run' | 'commitOffsets' | 'pause' | 'resume' | 'stop' | 'on' | 'events'
+  'run' | 'commitOffsets' | 'pause' | 'resume' | 'stop' | 'on' | 'events' | 'subscribe'
 >;
 
 /** What the user's handler receives for one message: the same shape as KafkaJS `eachMessage`. */
@@ -21,7 +21,9 @@ export interface KafkaJsMessage {
 }
 
 /** Groups partitions by topic, the shape KafkaJS pause/resume expect. */
-function byTopic(partitions: readonly TopicPartition[]): { topic: string; partitions: number[] }[] {
+export function byTopic(
+  partitions: readonly TopicPartition[],
+): { topic: string; partitions: number[] }[] {
   const topics = new Map<string, number[]>();
   for (const { topic, partition } of partitions) {
     const list = topics.get(topic) ?? [];
@@ -29,6 +31,51 @@ function byTopic(partitions: readonly TopicPartition[]): { topic: string; partit
     topics.set(topic, list);
   }
   return [...topics].map(([topic, list]) => ({ topic, partitions: list }));
+}
+
+/** Approximate bytes a message holds in memory: key, value and header names and values. */
+function sizeOf(message: KafkaMessage): number {
+  let size = (message.key?.length ?? 0) + (message.value?.length ?? 0);
+  for (const [name, value] of Object.entries(message.headers ?? {})) {
+    size += name.length;
+    for (const part of Array.isArray(value) ? value : [value]) {
+      size += part?.length ?? 0;
+    }
+  }
+  return size;
+}
+
+/** A header as text: its first value, decoded as UTF-8. */
+export function headerText(message: KafkaMessage, name: string): string | undefined {
+  const value = message.headers?.[name];
+  const first = Array.isArray(value) ? value[0] : value;
+  return first === undefined ? undefined : first.toString();
+}
+
+/** A fetched batch in the shape KafkaJS (and KafkaJS-compatible clients) hand to eachBatch. */
+export interface KafkaJsBatch {
+  readonly topic: string;
+  readonly partition: number;
+  readonly highWatermark: string;
+  readonly messages: readonly KafkaMessage[];
+}
+
+/** Turn a batch into core messages; the user's handler later gets `{ topic, partition, message }`. */
+export function toConsumedMessages(batch: KafkaJsBatch): ConsumedMessage[] {
+  const { topic, partition } = batch;
+  // The partition's end offset at this fetch (for lag). Clients send it; tolerate its absence.
+  const end: unknown = batch.highWatermark;
+  const highWatermark = typeof end === 'string' && /^\d+$/.test(end) ? BigInt(end) : undefined;
+  return batch.messages.map((message) => ({
+    topic,
+    partition,
+    offset: BigInt(message.offset),
+    key: message.key,
+    size: sizeOf(message),
+    ...(highWatermark === undefined ? {} : { highWatermark }),
+    header: (name: string) => headerText(message, name),
+    original: { topic, partition, message } satisfies KafkaJsMessage,
+  }));
 }
 
 /**
@@ -113,16 +160,6 @@ export class KafkaJsAdapter implements ClientAdapter {
     if (!payload.isRunning() || payload.isStale()) {
       return;
     }
-
-    const { batch } = payload;
-    const { topic, partition } = batch;
-    const messages: ConsumedMessage[] = batch.messages.map((message) => ({
-      topic,
-      partition,
-      offset: BigInt(message.offset),
-      key: message.key,
-      original: { topic, partition, message } satisfies KafkaJsMessage,
-    }));
-    events.onMessages(messages);
+    events.onMessages(toConsumedMessages(payload.batch));
   }
 }
