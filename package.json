@@ -5,6 +5,8 @@
   "keywords": [
     "kafka",
     "kafkajs",
+    "confluent",
+    "librdkafka",
     "consumer",
     "parallel",
     "concurrency",
@@ -77,6 +79,7 @@
     "@arethetypeswrong/cli": "^0.18.5",
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
+    "@confluentinc/kafka-javascript": "^1.11.1",
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.20.5",
     "@vitest/coverage-v8": "^5.1.0",
@@ -94,9 +97,13 @@
     "vitest": "^5.1.0"
   },
   "peerDependencies": {
+    "@confluentinc/kafka-javascript": "^1.11.0",
     "kafkajs": "^2.2.4"
   },
   "peerDependenciesMeta": {
+    "@confluentinc/kafka-javascript": {
+      "optional": true
+    },
     "kafkajs": {
       "optional": true
     }
