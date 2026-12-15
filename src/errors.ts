@@ -143,3 +143,40 @@ export class HandlerTimeoutError extends ParallelConsumerError {
     this.timeoutMs = timeoutMs;
   }
 }
+
+/**
+ * The order guard could not decide about a message (it never ran the handler for it):
+ *
+ * - `invalid-sequence`: your `sequence` function threw or returned something that is not a whole
+ *   number of at least 0. The message goes to the dead-letter queue, like a failed one.
+ * - `lookup-failed`: your `getLastSequence` threw. It is retried with backoff; the key waits.
+ *
+ * The original error is in `cause`.
+ */
+export class OrderGuardError extends ParallelConsumerError {
+  readonly topic: string;
+  readonly partition: number;
+  readonly offset: string;
+  readonly failure: 'invalid-sequence' | 'lookup-failed';
+
+  constructor(
+    position: MessagePosition,
+    failure: 'invalid-sequence' | 'lookup-failed',
+    cause: unknown,
+  ) {
+    const what =
+      failure === 'invalid-sequence'
+        ? 'its sequence number is missing or invalid, so it cannot be ordered. It goes to the dead-letter queue. Check orderGuard.sequence.'
+        : 'loading the last sequence number of its key failed. It is retried; the key waits. Check orderGuard.getLastSequence.';
+    super(
+      `Order guard: ${position.topic}[${String(position.partition)}] offset ${position.offset}: ${what} ` +
+        'See `cause` for the original error.',
+      { cause },
+    );
+    this.name = 'OrderGuardError';
+    this.topic = position.topic;
+    this.partition = position.partition;
+    this.offset = position.offset;
+    this.failure = failure;
+  }
+}

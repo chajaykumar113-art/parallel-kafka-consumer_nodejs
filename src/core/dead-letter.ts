@@ -5,13 +5,15 @@ export type DeadLetterReason =
   /** Its handler failed on every attempt. */
   | 'failed'
   /** An earlier message of the same key went to the DLQ, so this one followed it unprocessed. */
-  | 'parked';
+  | 'parked'
+  /** Order guard: a sequence number before it never arrived within gapTimeoutMs (ADR 0003). */
+  | 'gap';
 
 /** One message on its way to the dead-letter queue. */
 export interface DeadLetterRecord {
   readonly message: ConsumedMessage;
   readonly reason: DeadLetterReason;
-  /** How many times the handler ran for it (0 for a parked message). */
+  /** How many times the handler ran for it (0 for a parked or gap message). */
   readonly attempts: number;
   /** The last handler error, for `failed` messages. */
   readonly error?: unknown;
