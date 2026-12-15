@@ -34,3 +34,24 @@ export function kafkaConfig(clientId: string): KafkaConfig {
 
   return { clientId, brokers, ...(ssl ? { ssl } : {}) };
 }
+
+/**
+ * The same connection settings for @confluentinc/kafka-javascript, which takes librdkafka
+ * properties (TLS files are given as paths).
+ */
+export function confluentConfig(clientId: string): Record<string, string> {
+  const brokers = process.env.KAFKA_BROKERS ?? 'localhost:9092,localhost:9094,localhost:9096';
+  const { KAFKA_SSL_CA: ca, KAFKA_SSL_CERT: cert, KAFKA_SSL_KEY: key } = process.env;
+  return {
+    'bootstrap.servers': brokers,
+    'client.id': clientId,
+    ...(ca && cert && key
+      ? {
+          'security.protocol': 'ssl',
+          'ssl.ca.location': ca,
+          'ssl.certificate.location': cert,
+          'ssl.key.location': key,
+        }
+      : {}),
+  };
+}
