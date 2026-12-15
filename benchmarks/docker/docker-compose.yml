@@ -1,0 +1,93 @@
+# Reproducible benchmark: a 3-broker Kafka cluster (KRaft) plus the benchmark programs.
+#
+#   docker compose -f benchmarks/docker/docker-compose.yml --profile bench up --build --abort-on-container-exit
+#   docker compose -f benchmarks/docker/docker-compose.yml --profile live up --build   (Postman target :8080)
+#   docker compose -f benchmarks/docker/docker-compose.yml down -v
+#
+# Results land in benchmarks/docker/results/. Settings: see the environment blocks below.
+
+x-kafka: &kafka
+  image: apache/kafka:4.1.0
+  mem_limit: 1200m
+  healthcheck:
+    test:
+      [
+        'CMD-SHELL',
+        '/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1',
+      ]
+    interval: 5s
+    timeout: 10s
+    retries: 30
+  environment: &kafka-env
+    KAFKA_PROCESS_ROLES: broker,controller
+    KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+    KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+    KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+    KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+    KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+    KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+    KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+    KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    KAFKA_HEAP_OPTS: -Xmx768m -Xms768m
+    CLUSTER_ID: pkc-bench-cluster-0000001
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: benchmarks/docker/Dockerfile
+  environment: &node-env
+    KAFKA_BROKERS: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    KAFKA_DELETE_TEST_TOPICS: 'true'
+  volumes:
+    - ./results:/app/benchmarks/docker/results
+  depends_on:
+    kafka-1: { condition: service_healthy }
+    kafka-2: { condition: service_healthy }
+    kafka-3: { condition: service_healthy }
+
+services:
+  kafka-1:
+    <<: *kafka
+    environment:
+      { <<: *kafka-env, KAFKA_NODE_ID: 1, KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-1:9092 }
+  kafka-2:
+    <<: *kafka
+    environment:
+      { <<: *kafka-env, KAFKA_NODE_ID: 2, KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-2:9092 }
+  kafka-3:
+    <<: *kafka
+    environment:
+      { <<: *kafka-env, KAFKA_NODE_ID: 3, KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-3:9092 }
+
+  # Scale benchmark: seeds MESSAGES, then runs plain eachMessage, eachBatch + Promise.all and the
+  # library on the same data, then the library under crash and rebalance.
+  bench:
+    <<: *node
+    profiles: [bench]
+    mem_limit: 2g
+    command: ['npx', 'tsx', 'benchmarks/docker/run.ts']
+    environment:
+      <<: *node-env
+      MESSAGES: '2000000'
+      KEYS: '20000'
+      PARTITIONS: '12'
+      HANDLER_MIN_MS: '2'
+      HANDLER_MAX_MS: '8'
+      LIBRARY_CONCURRENCY: '500'
+      TIME_BOX_SECONDS: '120'
+
+  # Postman run: each request waits until its consumer processed the event, so Postman's own
+  # graphs (response time, throughput, errors) compare the three consumers. See postman/.
+  pipeline-api:
+    <<: *node
+    profiles: [live]
+    mem_limit: 1500m
+    command: ['npx', 'tsx', 'benchmarks/docker/pipeline-api.ts']
+    ports: ['8080:8080']
+    environment:
+      <<: *node-env
+      HANDLER_MIN_MS: '5'
+      HANDLER_MAX_MS: '25'
+      LIBRARY_CONCURRENCY: '200'
+      PARTITIONS: '12'
