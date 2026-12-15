@@ -33,3 +33,24 @@ export function toQueueKey(rawKey: RawKey, location: MessageLocation): string {
 
   return `${scope}k${SEPARATOR}${bytes.toString('latin1')}`;
 }
+
+/**
+ * Which messages must run one after another:
+ *
+ * - `key`: messages with the same key in a partition (the default).
+ * - `partition`: every message of a partition, one at a time; partitions run in parallel.
+ * - `none`: nothing; every message runs as soon as a slot is free. Commits stay safe.
+ */
+export type OrderingMode = 'key' | 'partition' | 'none';
+
+/** The queue a message joins under the given ordering mode. */
+export function queueKeyFor(mode: OrderingMode, rawKey: RawKey, location: MessageLocation): string {
+  switch (mode) {
+    case 'key':
+      return toQueueKey(rawKey, location);
+    case 'partition':
+      return `${location.topic}${SEPARATOR}${String(location.partition)}${SEPARATOR}p`;
+    case 'none':
+      return toQueueKey(null, location);
+  }
+}

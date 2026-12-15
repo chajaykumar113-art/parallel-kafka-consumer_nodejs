@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { toQueueKey, type MessageLocation } from '../../../src/core/queue-key.js';
+import { queueKeyFor, toQueueKey, type MessageLocation } from '../../../src/core/queue-key.js';
 
 const at = (offset: bigint, partition = 2, topic = 'order-events'): MessageLocation => ({
   topic,
@@ -67,5 +67,31 @@ describe('toQueueKey', () => {
 
   it('separates null-key messages with the same offset in different partitions', () => {
     expect(toQueueKey(null, at(9n, 0))).not.toBe(toQueueKey(null, at(9n, 1)));
+  });
+});
+
+describe('queueKeyFor', () => {
+  const at = (partition: number, offset: number) => ({
+    topic: 'orders',
+    partition,
+    offset: BigInt(offset),
+  });
+
+  it("'key' groups by key, like toQueueKey", () => {
+    expect(queueKeyFor('key', 'a', at(0, 1))).toBe(toQueueKey('a', at(0, 1)));
+    expect(queueKeyFor('key', 'a', at(0, 1))).toBe(queueKeyFor('key', 'a', at(0, 2)));
+    expect(queueKeyFor('key', 'a', at(0, 1))).not.toBe(queueKeyFor('key', 'b', at(0, 2)));
+  });
+
+  it("'partition' puts every message of a partition in one queue", () => {
+    expect(queueKeyFor('partition', 'a', at(0, 1))).toBe(queueKeyFor('partition', 'b', at(0, 2)));
+    expect(queueKeyFor('partition', null, at(0, 3))).toBe(queueKeyFor('partition', 'a', at(0, 1)));
+    expect(queueKeyFor('partition', 'a', at(0, 1))).not.toBe(
+      queueKeyFor('partition', 'a', at(1, 1)),
+    );
+  });
+
+  it("'none' gives every message its own queue, even with the same key", () => {
+    expect(queueKeyFor('none', 'a', at(0, 1))).not.toBe(queueKeyFor('none', 'a', at(0, 2)));
   });
 });
