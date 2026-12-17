@@ -1,5 +1,6 @@
 # parallel-kafka-consumer
 
+[![npm](https://img.shields.io/npm/v/parallel-kafka-consumer.svg)](https://www.npmjs.com/package/parallel-kafka-consumer)
 [![CI](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](package.json)
