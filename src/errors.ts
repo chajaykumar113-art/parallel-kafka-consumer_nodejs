@@ -121,3 +121,62 @@ export class DeadLetterError extends ParallelConsumerError {
     this.offset = position.offset;
   }
 }
+
+/**
+ * A handler attempt ran longer than handlerTimeoutMs. It arrives as the `cause` of a
+ * {@link HandlerError} and counts as a failed attempt (retried, then the dead-letter queue).
+ *
+ * The attempt's AbortSignal is aborted. JavaScript cannot stop a running promise, so the next
+ * attempt or message of the same key starts only after this run settles: key order holds.
+ */
+export class HandlerTimeoutError extends ParallelConsumerError {
+  /** The limit that was passed, in milliseconds. */
+  readonly timeoutMs: number;
+
+  constructor(timeoutMs: number) {
+    super(
+      `The handler did not finish within handlerTimeoutMs (${String(timeoutMs)} ms), so its AbortSignal ` +
+        'was aborted. Later work of the same key waits until this run settles. If the handler needs ' +
+        'longer, raise handlerTimeoutMs; if it hangs, pass the signal to the calls that can hang.',
+    );
+    this.name = 'HandlerTimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * The order guard could not decide about a message (it never ran the handler for it):
+ *
+ * - `invalid-sequence`: your `sequence` function threw or returned something that is not a whole
+ *   number of at least 0. The message goes to the dead-letter queue, like a failed one.
+ * - `lookup-failed`: your `getLastSequence` threw. It is retried with backoff; the key waits.
+ *
+ * The original error is in `cause`.
+ */
+export class OrderGuardError extends ParallelConsumerError {
+  readonly topic: string;
+  readonly partition: number;
+  readonly offset: string;
+  readonly failure: 'invalid-sequence' | 'lookup-failed';
+
+  constructor(
+    position: MessagePosition,
+    failure: 'invalid-sequence' | 'lookup-failed',
+    cause: unknown,
+  ) {
+    const what =
+      failure === 'invalid-sequence'
+        ? 'its sequence number is missing or invalid, so it cannot be ordered. It goes to the dead-letter queue. Check orderGuard.sequence.'
+        : 'loading the last sequence number of its key failed. It is retried; the key waits. Check orderGuard.getLastSequence.';
+    super(
+      `Order guard: ${position.topic}[${String(position.partition)}] offset ${position.offset}: ${what} ` +
+        'See `cause` for the original error.',
+      { cause },
+    );
+    this.name = 'OrderGuardError';
+    this.topic = position.topic;
+    this.partition = position.partition;
+    this.offset = position.offset;
+    this.failure = failure;
+  }
+}

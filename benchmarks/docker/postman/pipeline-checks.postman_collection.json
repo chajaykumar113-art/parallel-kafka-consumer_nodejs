@@ -1,0 +1,274 @@
+{
+  "info": {
+    "name": "parallel-kafka-consumer - pipeline checks",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Functional checks of the pipeline API before a load run: health, each setup answers after processing, sequence numbers go up per order, bad input is rejected.\n\n`postman collection run benchmarks/docker/postman/pipeline-checks.postman_collection.json -e benchmarks/docker/postman/library.postman_environment.json`"
+  },
+  "item": [
+    {
+      "name": "Health",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/health",
+          "host": ["{{baseUrl}}"],
+          "path": ["health"]
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('API is up', () => pm.response.to.have.status(200));",
+              "pm.test('three setups', () => pm.expect(pm.response.json().setups).to.have.members(['plain','promise-all','library']));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "First event of a new order",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/{{setup}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "{{setup}}"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"orderId\": \"{{checkOrderId}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": ["pm.collectionVariables.set('checkOrderId', `check-${Date.now()}`);"]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.test('processed', () => pm.response.to.have.status(200));",
+              "pm.test('seq 1', () => pm.expect(body.seq).to.eql(1));",
+              "pm.test('in order', () => pm.expect(body.inOrder).to.eql(true));",
+              "pm.test('names the setup', () => pm.expect(body.setup).to.eql(pm.environment.get('setup')));",
+              "pm.test('waited for processing', () => pm.expect(body.waitedMs).to.be.at.least(5));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Next event of the same order",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/{{setup}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "{{setup}}"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"orderId\": \"{{checkOrderId}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.test('processed', () => pm.response.to.have.status(200));",
+              "pm.test('seq goes up by 1', () => pm.expect(body.seq).to.eql(2));",
+              "pm.test('in order', () => pm.expect(body.inOrder).to.eql(true));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Random order of the pool",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/{{setup}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "{{setup}}"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('processed', () => pm.response.to.have.status(200));",
+              "pm.test('order id from the pool', () => pm.expect(pm.response.json().orderId).to.match(/^order-\\d+$/));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Rejects a bad order id",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/{{setup}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "{{setup}}"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"orderId\": 123\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('400', () => pm.response.to.have.status(400));",
+              "pm.test('explains', () => pm.expect(pm.response.json().error).to.include('orderId'));"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Rejects invalid JSON",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/{{setup}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "{{setup}}"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{ not json",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": ["pm.test('400', () => pm.response.to.have.status(400));"]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Unknown setup",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/nothing",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "nothing"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": ["pm.test('404', () => pm.response.to.have.status(404));"]
+          }
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "checkOrderId",
+      "value": ""
+    }
+  ]
+}

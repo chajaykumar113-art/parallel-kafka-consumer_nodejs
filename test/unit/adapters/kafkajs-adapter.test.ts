@@ -118,6 +118,19 @@ describe('KafkaJsAdapter', () => {
     expect(received[0]?.[1]?.key).toBeNull();
   });
 
+  it('measures each message: key, value and headers', async () => {
+    const { deliver, message, received } = await started();
+    const withHeaders = {
+      ...message('1', 'abc'), // key 3 bytes, value '{}' 2 bytes
+      headers: { trace: Buffer.from('12345'), tags: [Buffer.from('ab'), 'cd'], empty: undefined },
+    } as KafkaMessage;
+    await deliver(0, [withHeaders, { ...message('2', null), value: null }]);
+
+    // 3 + 2 + ('trace' 5 + 5) + ('tags' 4 + 2 + 2) + ('empty' 5) = 28
+    expect(received[0]?.[0]?.size).toBe(28);
+    expect(received[0]?.[1]?.size).toBe(0);
+  });
+
   it('gives the handler the same shape as KafkaJS eachMessage', async () => {
     const { deliver, message, received } = await started();
     const kafkaMessage = message('5', '123');

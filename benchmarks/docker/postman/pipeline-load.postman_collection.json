@@ -1,0 +1,59 @@
+{
+  "info": {
+    "name": "parallel-kafka-consumer - pipeline load",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Performance test of the whole pipeline: HTTP \u2192 Kafka \u2192 consumer \u2192 done. Each request waits until the consumer processed its event.\n\nRun it once per environment (plain, promise-all, library) with the same load profile, e.g.\n`postman performance run <collection-id> -e <environment-id> --load-profile ramp-up --base-vu 10 --peak-vu 200 --duration 5`.\n\nA request fails when the event ran out of order (`inOrder: false`) or was not processed in time."
+  },
+  "item": [
+    {
+      "name": "Place order event and wait until processed",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/orders/{{setup}}",
+          "host": ["{{baseUrl}}"],
+          "path": ["orders", "{{setup}}"]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"orderId\": \"{{orderId}}\"\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        }
+      },
+      "event": [
+        {
+          "listen": "prerequest",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "// A random order of the pool: many orders get several events, some of them concurrently.",
+              "const pool = Number(pm.environment.get('orderPool') || 1000);",
+              "pm.variables.set('orderId', `order-${Math.floor(Math.random() * pool)}`);"
+            ]
+          }
+        },
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const body = pm.response.json();",
+              "pm.test('processed (not timed out)', () => pm.response.to.have.status(200));",
+              "pm.test('processed in order for its order id', () => pm.expect(body.inOrder, `seq ${body.seq} of ${body.orderId} ran before an earlier event`).to.eql(true));"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

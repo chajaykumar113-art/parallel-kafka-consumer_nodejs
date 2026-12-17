@@ -16,6 +16,12 @@ export interface ConsumedMessage extends TopicPartition {
   readonly offset: bigint;
   /** The Kafka key bytes, or `null` when the message has no key. */
   readonly key: Uint8Array | null;
+  /** The partition's end offset when the message was fetched, if the client knows it (for lag). */
+  readonly highWatermark?: bigint;
+  /** Approximate memory the message takes (key, value and headers), in bytes. Default 0. */
+  readonly size?: number;
+  /** Read a header as text (first value), if the client supports headers. */
+  readonly header?: (name: string) => string | undefined;
   /** The client's own message object, handed unchanged to the user's handler. */
   readonly original: unknown;
 }

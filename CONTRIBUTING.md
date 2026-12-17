@@ -134,17 +134,31 @@ Kafka client: it talks to clients only through the `ClientAdapter` contract.
 
 These need a running Kafka cluster. Connection settings come from environment variables:
 
-| Variable                                          | Meaning                                                                                                       |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `KAFKA_BROKERS`                                   | Comma-separated brokers, default `localhost:9092,localhost:9094,localhost:9096`                               |
-| `KAFKA_SSL_CA`, `KAFKA_SSL_CERT`, `KAFKA_SSL_KEY` | PEM file paths, for clusters that require mutual TLS                                                          |
-| `KAFKA_DELETE_TEST_TOPICS`                        | `true` to delete test topics afterwards. Leave it off on Windows: deleting topics there crashes Kafka brokers |
+| Variable                                          | Meaning                                                                                                                                                        |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `KAFKA_BROKERS`                                   | Comma-separated brokers, default `localhost:9092,localhost:9094,localhost:9096`                                                                                |
+| `KAFKA_SSL_CA`, `KAFKA_SSL_CERT`, `KAFKA_SSL_KEY` | PEM file paths, for clusters that require mutual TLS                                                                                                           |
+| `KAFKA_DELETE_TEST_TOPICS`                        | `true` to delete test topics afterwards. Leave it off on Windows: deleting topics there crashes Kafka brokers                                                  |
+| `KAFKA_STOP_BROKER_CMD`, `KAFKA_START_BROKER_CMD` | Shell commands that stop and start one broker, for example `docker kill kafka2` and `docker start kafka2`. The broker failure test runs only when both are set |
 
 ```bash
 npm run test:integration
 npm run bench:preview -- results.json
 npm run bench:charts -- results.json charts.html
 ```
+
+## Releasing (maintainers)
+
+Releases are published from GitHub Actions with npm trusted publishing, so no npm token exists
+anywhere. Everything is in [.github/workflows/release-please.yml](.github/workflows/release-please.yml).
+
+- **Pre-release** (for testing): Actions → release → Run workflow → branch `staging`, version such
+  as `0.1.0-beta.1`. It is published under the `next` tag; users only get it with
+  `npm install parallel-kafka-consumer@next`.
+- **Release**: merge the release-please pull request on `main`. It updates `CHANGELOG.md` and the
+  version, tags the release, and the same workflow publishes it under `latest`.
+
+Both run the full checks and the package smoke test before `npm publish`.
 
 ## Security
 

@@ -3,6 +3,7 @@ import {
   CommitError,
   DeadLetterError,
   HandlerError,
+  HandlerTimeoutError,
   ParallelConsumerError,
   ShutdownTimeoutError,
 } from '../../src/errors.js';
@@ -96,5 +97,17 @@ describe('DeadLetterError', () => {
       cause,
     });
     expect(err.message).toContain('not committed until the message is stored');
+  });
+});
+
+describe('HandlerTimeoutError', () => {
+  it('names the limit and says how to fix it', () => {
+    const err = new HandlerTimeoutError(10_000);
+
+    expect(err).toBeInstanceOf(ParallelConsumerError);
+    expect(err.name).toBe('HandlerTimeoutError');
+    expect(err.timeoutMs).toBe(10_000);
+    expect(err.message).toContain('handlerTimeoutMs (10000 ms)');
+    expect(err.message).toContain('raise handlerTimeoutMs');
   });
 });
