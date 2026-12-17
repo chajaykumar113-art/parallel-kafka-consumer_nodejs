@@ -11,6 +11,8 @@ Key-ordered parallel Kafka consumer for Node.js. Process many messages of one pa
 > Tested against a real 3-broker Kafka cluster, including broker failure, crash and rebalance.
 > See [Current limitations](#current-limitations).
 
+![2 million Kafka messages: 9.6x faster than KafkaJS eachMessage, 0 order violations, 0 lost after a crash and rebalance](docs/images/benchmark-2m.png)
+
 ## Why
 
 A normal Kafka consumer handles one message per partition at a time. When each message waits on a
@@ -329,6 +331,28 @@ warnings instead of crashing the process.
 
 All errors extend `ParallelConsumerError`. Besides `'error'`, the `'dlq'` event fires for every
 message written to the dead-letter queue, and `'gap'` when the order guard gives up on a key.
+
+## Benchmark
+
+2,000,000 messages (20,000 keys × 100 events, 12 partitions), the same handler (2-8 ms of
+simulated I/O) in three setups, on 3 Kafka brokers in Docker (replication 3), 16-core Ryzen 7
+laptop, Node 24. Library `concurrency: 500`.
+
+| Setup                      | Messages/s | Order violations | Duplicates | Missing |
+| -------------------------- | ---------: | ---------------: | ---------: | ------: |
+| KafkaJS `eachMessage`      |      2,433 |                0 |          0 |     (1) |
+| `eachBatch` + Promise.all  |    114,449 |        1,811,668 |          0 |       0 |
+| parallel-kafka-consumer    |     23,304 |                0 |          0 |       0 |
+| ... with crash + rebalance |     29,244 |                0 | 45,557 (2) |       0 |
+
+1. Stopped after 120 s at a steady rate; finishing would take about 14 minutes.
+2. A worker was killed mid-run and a new one joined. Finished work that was not yet committed ran
+   again (at-least-once delivery), so handlers should be idempotent. Nothing was lost and no key
+   ran out of order.
+
+`Promise.all` is the fastest because it ignores order: 90.6% of messages ran out of order. This is
+one run on one machine; your numbers depend on your handler, hardware and cluster. Run it yourself
+with `docker compose -f benchmarks/docker/docker-compose.yml --profile bench up --build --abort-on-container-exit`.
 
 ## Current limitations
 
