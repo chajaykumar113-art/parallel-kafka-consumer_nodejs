@@ -4,7 +4,7 @@
     ".": {
       "release-type": "node",
       "package-name": "parallel-kafka-consumer",
-      "bump-minor-pre-major": true,
+      "release-as": "1.0.0",
       "changelog-path": "CHANGELOG.md"
     }
   }

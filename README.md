@@ -7,8 +7,8 @@
 
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
-> **Status: pre-release, not on npm yet.** Everything below works and is tested against a real
-> Kafka cluster. See [Current limitations](#current-limitations).
+> Tested against a real 3-broker Kafka cluster, including broker failure, crash and rebalance.
+> See [Current limitations](#current-limitations).
 
 ## Why
 
@@ -385,6 +385,9 @@ npm run test:package       # installs the packed package in a temp project and u
 npm run test:integration   # needs a running Kafka cluster (see CONTRIBUTING.md)
 npm run bench:preview      # benchmark against a running cluster; bench:charts draws the results
 ```
+
+What each check does, the order to run them in and how a release reaches npm:
+[docs/development.md](docs/development.md).
 
 ## Contributing
 
