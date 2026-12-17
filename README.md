@@ -7,8 +7,8 @@
 
 Key-ordered parallel Kafka consumer for Node.js. Process many messages of one partition at once, keep order per key, and commit only the safe offset.
 
-> **Status: pre-release, not on npm yet.** Everything below works and is tested against a real
-> Kafka cluster. See [Current limitations](#current-limitations).
+> Tested against a real 3-broker Kafka cluster, including broker failure, crash and rebalance.
+> See [Current limitations](#current-limitations).
 
 ## Why
 
@@ -385,6 +385,40 @@ npm run test:package       # installs the packed package in a temp project and u
 npm run test:integration   # needs a running Kafka cluster (see CONTRIBUTING.md)
 npm run bench:preview      # benchmark against a running cluster; bench:charts draws the results
 ```
+
+### What the checks do
+
+An npm package is a zip file (`.tgz`) of the built code plus `package.json`. The checks below make
+sure the code is right, that it builds, and that the zip works when someone installs it.
+
+| Command                 | What it does                                                                     | Why                                                              |
+| ----------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `npm run lint`          | ESLint reads the code for bugs and bad patterns, such as a promise nobody awaits | Catches mistakes before they run                                 |
+| `npm run typecheck`     | TypeScript checks every type without writing any files                           | Catches wrong types, such as text where a number belongs         |
+| `npm test`              | Runs the unit tests with Vitest                                                  | Proves the logic still works after a change                      |
+| `npm run build`         | tsup turns `src/*.ts` into `dist/`: ESM, CommonJS and `.d.ts` type files         | Users get `dist/`, not the TypeScript source                     |
+| `npm run check:package` | publint and arethetypeswrong inspect the packed package                          | A package can build and still fail to import; this catches that  |
+| `npm run test:package`  | Packs the package, installs it in a fresh project, uses it from ESM, CJS and TS  | The closest thing to a real user installing it                   |
+| `npm pack --dry-run`    | Lists exactly which files would go into the zip, without creating it             | Last check that no tests, notes or secrets end up in the package |
+
+Before opening a pull request, run them in this order (one per line in Windows PowerShell 5.1,
+which has no `&&`):
+
+```bash
+npm run format:check && npm run lint && npm run typecheck && npm test && npm run test:package
+```
+
+`npm publish` runs lint, typecheck, tests, build and `check:package` again on its own (the
+`prepublishOnly` script), so a broken build cannot be published.
+
+### How a release reaches npm
+
+Releases are published by GitHub Actions, not from a laptop. Commits flow `dev → staging → main`; on
+`main`, release-please opens a release pull request that sets the version and writes `CHANGELOG.md`
+from the commit messages. Merging it tags the release (`v1.2.3`) and GitHub Actions runs `npm ci` (a
+clean install of the exact versions in `package-lock.json`) and `npm publish` with npm trusted
+publishing, so no npm token exists anywhere. A published version number can never be reused.
+Details in [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
 
 ## Contributing
 

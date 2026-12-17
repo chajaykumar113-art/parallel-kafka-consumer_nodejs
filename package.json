@@ -24,7 +24,6 @@
   ],
   "author": "ajay kumar ch",
   "license": "MIT",
-  "private": true,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs.git"

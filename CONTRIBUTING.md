@@ -153,7 +153,7 @@ Releases are published from GitHub Actions with npm trusted publishing, so no np
 anywhere. Everything is in [.github/workflows/release-please.yml](.github/workflows/release-please.yml).
 
 - **Pre-release** (for testing): Actions → release → Run workflow → branch `staging`, version such
-  as `0.1.0-beta.1`. It is published under the `next` tag; users only get it with
+  as `1.1.0-beta.1`. It is published under the `next` tag; users only get it with
   `npm install parallel-kafka-consumer@next`.
 - **Release**: merge the release-please pull request on `main`. It updates `CHANGELOG.md` and the
   version, tags the release, and the same workflow publishes it under `latest`.
