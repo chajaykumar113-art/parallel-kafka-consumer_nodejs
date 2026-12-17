@@ -12,7 +12,8 @@ npm install   # also installs the commit-message hook
 npm test      # unit tests, no Kafka needed
 ```
 
-All scripts are listed in the [README](README.md#development).
+All scripts are listed in the [README](README.md#development); what each check does and how a
+release reaches npm is explained in [docs/development.md](docs/development.md).
 
 ## How to contribute
 
