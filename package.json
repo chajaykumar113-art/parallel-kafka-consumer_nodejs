@@ -1,6 +1,6 @@
 {
   "name": "parallel-kafka-consumer",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Key-ordered parallel Kafka consumer for Node.js with safe offset commits",
   "keywords": [
     "kafka",
