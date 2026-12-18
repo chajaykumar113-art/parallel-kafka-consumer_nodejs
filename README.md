@@ -1,5 +1,6 @@
 # parallel-kafka-consumer
 
+[![npm](https://img.shields.io/npm/v/parallel-kafka-consumer.svg)](https://www.npmjs.com/package/parallel-kafka-consumer)
 [![CI](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](package.json)
@@ -9,6 +10,8 @@ Key-ordered parallel Kafka consumer for Node.js. Process many messages of one pa
 
 > Tested against a real 3-broker Kafka cluster, including broker failure, crash and rebalance.
 > See [Current limitations](#current-limitations).
+
+![2 million Kafka messages, average of 3 runs: 10.3x faster than KafkaJS eachMessage, 0 order violations, 0 lost after a crash and rebalance](docs/images/benchmark-2m.png)
 
 ## Why
 
@@ -28,20 +31,35 @@ you need:
 
 And the parts every production consumer needs, built in:
 
-| Feature              | What you get                                                                                       |
-| -------------------- | -------------------------------------------------------------------------------------------------- |
-| Retries              | Exponential backoff with jitter; the key waits, other keys keep running.                           |
-| Dead-letter queue    | After `retry.maxAttempts`, the message goes to a DLQ topic with `dlq-*` headers.                   |
-| Park key             | Later events of a failed key follow it to the DLQ, so you never process PAID after a lost CREATED. |
-| Handler timeout      | `handlerTimeoutMs` aborts slow attempts through an `AbortSignal`, without breaking key order.      |
-| `orderGuard`         | off                                                                                                | Per-key sequence numbers: events of a key run in sequence order, never skipping a number. See [Order guard](#order-guard). Needs `dlq` and `ordering: 'key'`. |
-| Backpressure         | Fetching pauses when `maxBufferedMessages` are held, so memory stays bounded.                      |
-| Graceful stop        | `stop()` finishes running work up to a time limit, commits, then leaves the group.                 |
-| Typed errors         | `HandlerError`, `CommitError`, `DeadLetterError` … with position, never message contents.          |
-| ESM, CommonJS, types | One package for `import`, `require` and TypeScript.                                                |
+| Feature              | What you get                                                                                                               |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Retries              | Exponential backoff with jitter; the key waits, other keys keep running.                                                   |
+| Dead-letter queue    | After `retry.maxAttempts`, the message goes to a DLQ topic with `dlq-*` headers.                                           |
+| Park key             | Later events of a failed key follow it to the DLQ, so you never process PAID after a lost CREATED.                         |
+| Handler timeout      | `handlerTimeoutMs` aborts slow attempts through an `AbortSignal`, without breaking key order.                              |
+| Order guard          | Per-key sequence numbers: events of a key run in sequence order, never skipping a number. See [Order guard](#order-guard). |
+| Backpressure         | Fetching pauses when `maxBufferedMessages` are held, so memory stays bounded.                                              |
+| Graceful stop        | `stop()` finishes running work up to a time limit, commits, then leaves the group.                                         |
+| Typed errors         | `HandlerError`, `CommitError`, `DeadLetterError` … with position, never message contents.                                  |
+| ESM, CommonJS, types | One package for `import`, `require` and TypeScript.                                                                        |
 
 Delivery is at-least-once: after a crash some messages can run again, so handlers should be
 idempotent.
+
+### Compared with a plain consumer
+
+|                                                 | `eachMessage` (KafkaJS or Confluent client) | `eachBatch` + `Promise.all`       | parallel-kafka-consumer                   |
+| ----------------------------------------------- | ------------------------------------------- | --------------------------------- | ----------------------------------------- |
+| Messages running at once                        | 1 per partition                             | a whole batch                     | up to `concurrency`, across partitions    |
+| Order per key                                   | yes (the whole partition in order)          | **no**                            | yes                                       |
+| One slow message holds up                       | its whole partition                         | the next batch                    | only later messages of its own key        |
+| Safe commit when messages finish unevenly       | not needed (one at a time)                  | you write it                      | built in                                  |
+| Retries that don't block other keys             | you write it                                | you write it                      | built in                                  |
+| Dead-letter queue                               | you write it                                | you write it                      | built in                                  |
+| Memory on a big backlog                         | one message per partition                   | one batch                         | capped by `maxBufferedMessages` and bytes |
+| Measured, 2M messages ([Benchmark](#benchmark)) | 2,417 msg/s                                 | 141,507 msg/s, 90.6% out of order | 24,800 msg/s, 0 out of order              |
+
+How the safe commit, ordering, backpressure and rebalances work: [How it works](#how-it-works).
 
 ## Quick start
 
@@ -329,6 +347,32 @@ warnings instead of crashing the process.
 All errors extend `ParallelConsumerError`. Besides `'error'`, the `'dlq'` event fires for every
 message written to the dead-letter queue, and `'gap'` when the order guard gives up on a key.
 
+## Benchmark
+
+2,000,000 messages (20,000 keys × 100 events, 12 partitions), the same handler (2-8 ms of
+simulated I/O) in three setups, on 3 Kafka brokers in Docker (replication 3), Ryzen 7 laptop
+with 14 CPUs and 12 GB given to Docker, Node 24. Library `concurrency: 500`. Three runs, each on a
+fresh cluster; every setup processed all 2,000,000 messages in every run.
+
+![Benchmark details: messages processed over time, throughput and per-key order violations for KafkaJS eachMessage, eachBatch + Promise.all and parallel-kafka-consumer](docs/images/benchmark-2m-details.png)
+
+| Setup                      | Messages/s (average) | Lowest - highest  | Time for 2M | Order violations | Duplicates         | Missing |
+| -------------------------- | -------------------: | ----------------- | ----------: | ---------------: | ------------------ | ------: |
+| KafkaJS `eachMessage`      |                2,417 | 2,415 - 2,418     |      13.8 m |                0 | 0                  |       0 |
+| `eachBatch` + Promise.all  |              141,507 | 140,617 - 142,450 |        14 s |     about 1.81 M | 0                  |       0 |
+| parallel-kafka-consumer    |               24,800 | 22,445 - 26,018   |   77 - 89 s |                0 | 0                  |       0 |
+| ... with crash + rebalance |               31,410 | 28,677 - 34,490   |   58 - 70 s |                0 | 4,685 - 52,244 (1) |       0 |
+
+1. A worker was killed mid-run and a new one joined. Finished work that was not yet committed ran
+   again (at-least-once delivery), so handlers should be idempotent. How many depends on where in
+   the 5 s commit interval the crash lands. Nothing was lost and no key ran out of order. This run
+   uses several consumer processes, so its rate is not comparable with the rows above.
+
+The library is 10.3× faster than `eachMessage` on average (9.3× to 10.8×). `Promise.all` is the
+fastest because it ignores order: 90.6% of messages ran out of order in every run. Your numbers
+depend on your handler, hardware and cluster. Run it yourself with
+`docker compose -f benchmarks/docker/docker-compose.yml --profile bench up --build --abort-on-container-exit`.
+
 ## Current limitations
 
 Known limitations:
@@ -349,8 +393,74 @@ Kafka ──► client adapter ──► queue per key ──► scheduler (conc
                  └──────────── commit the safe offset per partition ◄────────────────┘
 ```
 
-The core knows nothing about any Kafka client; each client gets a small adapter. KafkaJS is
-supported first.
+The core knows nothing about any Kafka client; each client (KafkaJS and
+@confluentinc/kafka-javascript) gets a small adapter.
+
+### Safe commits: what if message 9 finishes before message 5?
+
+Kafka stores one number per partition: the offset to start from next. The library commits the
+first message that is not finished yet, never a later one:
+
+```
+partition 0   offset:  0     1     2     3     4     5     6     7     8     9
+              state:   done  done  done  done  done  RUN   done  done  done  done
+                                                     ▲
+                                     first unfinished message → commit 5
+```
+
+- Messages 6 to 9 are finished, but the commit stays at 5 until message 5 finishes. Then it moves
+  straight to 10.
+- If the process crashes now, the next consumer starts at 5: message 5 runs (it never finished)
+  and 6 to 9 run again. Nothing is skipped; some work repeats, so handlers should be idempotent.
+- A failing message holds the commit the same way, until it succeeds or is stored in the
+  dead-letter queue.
+- Commits are explicit (auto-commit is off) and happen every `commitIntervalMs` (5 s), on
+  `stop()`, and when partitions are taken away.
+
+### Ordering modes
+
+```ts
+// 'key' (default): same key in order, different keys in parallel
+new ParallelConsumer(consumer, { ordering: 'key', concurrency: 50 });
+
+// 'partition': one message per partition at a time, like eachMessage,
+// plus retries, dead-letter queue and safe commits
+new ParallelConsumer(consumer, { ordering: 'partition' });
+
+// 'none': no order at all, full parallelism; commits stay safe
+new ParallelConsumer(consumer, { ordering: 'none', concurrency: 200 });
+```
+
+| Mode        | Use it when                                                             |
+| ----------- | ----------------------------------------------------------------------- |
+| `key`       | events of one thing must stay in order (an order, an account, a device) |
+| `partition` | every message of a partition must stay in order                         |
+| `none`      | every message is independent (emails, notifications, log lines)         |
+
+In `key` mode, messages without a key have nothing to stay in order with, so they run in
+parallel.
+
+### Backpressure: what happens when messages arrive faster than they finish
+
+- The library counts the messages it holds (queued plus running) and their bytes.
+- When they reach `maxBufferedMessages` (10,000) or `maxBufferedBytes` (100 MiB), it pauses
+  fetching. When both drop to half, it resumes.
+- The backlog waits in Kafka, not in memory: a sudden spike makes lag grow, not memory.
+- Pausing does not leave the consumer group; heartbeats continue, so a pause does not cause a
+  rebalance.
+- The limit is soft: a batch that was already fetched is still accepted.
+
+### Rebalances: when partitions move to another consumer
+
+1. Queued messages of the lost partitions are dropped. The new owner reads them from Kafka.
+2. Finished work of the lost partitions gets a last commit, so the new owner does not repeat it.
+   If that commit arrives too late, the new owner starts from the previous commit: some work
+   repeats, nothing is lost.
+3. Handlers already running for a lost partition finish, but this consumer no longer commits their
+   result.
+
+This is tested against a real 3-broker cluster with consumers joining, leaving and being killed
+mid-run, and in the crash run of the [benchmark](#benchmark).
 
 ## Project layout
 

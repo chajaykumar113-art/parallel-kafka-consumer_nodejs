@@ -8,7 +8,7 @@
 
 x-kafka: &kafka
   image: apache/kafka:4.1.0
-  mem_limit: 1200m
+  mem_limit: 2500m
   healthcheck:
     test:
       [
@@ -29,7 +29,7 @@ x-kafka: &kafka
     KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
     KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
     KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
-    KAFKA_HEAP_OPTS: -Xmx768m -Xms768m
+    KAFKA_HEAP_OPTS: -Xmx2g -Xms2g
     CLUSTER_ID: pkc-bench-cluster-0000001
 
 x-node: &node
@@ -65,7 +65,7 @@ services:
   bench:
     <<: *node
     profiles: [bench]
-    mem_limit: 2g
+    mem_limit: 3g
     command: ['npx', 'tsx', 'benchmarks/docker/run.ts']
     environment:
       <<: *node-env
@@ -75,7 +75,8 @@ services:
       HANDLER_MIN_MS: '2'
       HANDLER_MAX_MS: '8'
       LIBRARY_CONCURRENCY: '500'
-      TIME_BOX_SECONDS: '120'
+      TIME_BOX_SECONDS: '3600'
+      SETUP_LIMIT_SECONDS: '3600'
 
   # Postman run: each request waits until its consumer processed the event, so Postman's own
   # graphs (response time, throughput, errors) compare the three consumers. See postman/.
