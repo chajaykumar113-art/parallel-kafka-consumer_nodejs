@@ -2,7 +2,7 @@
 // Packs the real tarball, installs it into a throwaway project and uses it
 // the way users do: require, import and TypeScript.
 import { execSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -13,16 +13,20 @@ const tsc = join(root, 'node_modules', 'typescript', 'bin', 'tsc');
 
 try {
   // 1. Pack exactly what npm would publish.
-  const [{ filename }] = JSON.parse(
+  // npm 11 prints an array, npm 12 an object keyed by package name.
+  const packed = JSON.parse(
     run(`npm pack --json --ignore-scripts --pack-destination "${work}"`, root),
   );
+  const { filename } = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
 
   // 2. A fresh "user" project with the tarball installed.
   cpSync(join(import.meta.dirname, 'fixture'), work, { recursive: true });
   writeFileSync(join(work, 'package.json'), JSON.stringify({ name: 'smoke-user', private: true }));
   // A realistic user project: users bring their own KafkaJS (an optional peer dependency), and
   // TypeScript users have @types/node (KafkaJS's own types need it too).
-  const devVersion = (name) => JSON.parse(run(`npm pkg get devDependencies.${name}`, root));
+  // Read package.json directly: `npm pkg get` prints JSON in npm 11 but plain text in npm 12.
+  const { devDependencies } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const devVersion = (name) => devDependencies[name];
   run(
     `npm install "./${filename}" "kafkajs@${devVersion('kafkajs')}" ` +
       `"@types/node@${devVersion('@types/node')}" --no-audit --no-fund`,
