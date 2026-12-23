@@ -1,10 +1,13 @@
 {
   "name": "parallel-kafka-consumer",
   "version": "1.0.0",
-  "description": "Key-ordered parallel Kafka consumer for Node.js with safe offset commits",
+  "description": "Key-ordered parallel Kafka consumer for Node.js: process one partition in parallel, keep order per key, commit only safe offsets. Retries, DLQ and backpressure built in. Works with KafkaJS and Confluent.",
   "keywords": [
     "kafka",
     "kafkajs",
+    "nodejs",
+    "parallel-kafka-consumer",
+    "kafka-parallel-consumer",
     "confluent",
     "librdkafka",
     "consumer",
@@ -22,7 +25,10 @@
     "dlq",
     "typescript"
   ],
-  "author": "ajay kumar ch",
+  "author": {
+    "name": "Ajay Kumar Ch",
+    "url": "https://github.com/chajaykumar113-art"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
