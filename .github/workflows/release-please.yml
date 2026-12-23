@@ -57,7 +57,8 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm install --global npm@latest # trusted publishing needs npm 11.5.1 or newer
       - run: npm ci
-      - run: node test/package/smoke.mjs # builds, packs and installs the package like a user
+      - run: npm run build # the smoke test packs dist/, so build it first
+      - run: node test/package/smoke.mjs # packs and installs the package like a user
       - run: npm publish # prepublishOnly runs lint, typecheck, tests, build and package checks
 
   publish-prerelease:
@@ -91,5 +92,6 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: npm version "$VERSION" --no-git-tag-version
-      - run: node test/package/smoke.mjs
+      - run: npm run build # the smoke test packs dist/, so build it first
+      - run: node test/package/smoke.mjs # packs and installs the package like a user
       - run: npm publish --tag next # never `latest`: users only get it with @next
