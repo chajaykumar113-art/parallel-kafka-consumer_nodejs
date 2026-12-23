@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/compare/parallel-kafka-consumer-v1.0.1...parallel-kafka-consumer-v1.0.2) (2026-12-23)
+
+
+### Continuous Integration
+
+* build the package before the publish smoke test ([462b511](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/commit/462b511b6773a383353bc1fa96f0c2174be5b62a))
+
 ## [1.0.1](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/compare/parallel-kafka-consumer-v1.0.0...parallel-kafka-consumer-v1.0.1) (2026-12-23)
 
 
