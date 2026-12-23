@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/compare/parallel-kafka-consumer-v1.0.0...parallel-kafka-consumer-v1.0.1) (2026-12-23)
+
+
+### Miscellaneous Chores
+
+* release 1.0.1 ([0739bd8](https://github.com/chajaykumar113-art/parallel-kafka-consumer_nodejs/commit/0739bd8bc63553269ad321c58c14c8b7f5bf1c50))
+
 ## 1.0.0 (2026-12-17)
 
 

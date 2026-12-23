@@ -1,6 +1,6 @@
 {
   "name": "parallel-kafka-consumer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Key-ordered parallel Kafka consumer for Node.js: process one partition in parallel, keep order per key, commit only safe offsets. Retries, DLQ and backpressure built in. Works with KafkaJS and Confluent.",
   "keywords": [
     "kafka",
